@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}迎风三号 · 语境单词记忆{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body data-platform-ai="{{ '1' if platform_ai else '0' }}">
+<div class="shell">
+  <aside class="rail">
+    <a class="brand" href="/">
+      <span class="brand-mark">迎</span>
+      <span class="brand-text">
+        <strong>迎风三号</strong>
+        <small>语境单词记忆</small>
+      </span>
+    </a>
+
+    <nav class="nav">
+      <a href="/" class="{{ 'on' if active == 'reader' else '' }}">阅读</a>
+      <a href="/queue" class="{{ 'on' if active == 'queue' else '' }}">生词队列</a>
+      <a href="/favorites" class="{{ 'on' if active == 'favorites' else '' }}">表达库</a>
+      <a href="/settings" class="{{ 'on' if active == 'settings' else '' }}">设置</a>
+    </nav>
+
+    {% block rail %}{% endblock %}
+
+    <div class="rail-foot" id="railFoot"></div>
+    {% if auth_enabled %}
+    <form action="{{ url_for('logout') }}" method="post" class="logout-form">
+      <input type="hidden" name="csrf" value="{{ auth_csrf }}">
+      {% if current_username %}<div class="muted" style="font-size:11.5px;margin-bottom:6px">账号：{{ current_username }}</div>{% endif %}
+      <button type="submit" class="btn">退出登录</button>
+    </form>
+    {% endif %}
+  </aside>
+
+  <main class="main">
+    {% block main %}{% endblock %}
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="{{ url_for('static', filename='js/common.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

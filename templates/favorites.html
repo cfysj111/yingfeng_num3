@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}表达库 · 迎风三号{% endblock %}
+
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>表达库</h1>
+    <p>你收藏的词和句子。这里不参与复习调度，是留给自己写作时翻的素材。</p>
+  </div>
+  <div class="muted" id="favSummary"></div>
+</div>
+
+<div id="favList"></div>
+
+<div class="empty" id="favEmpty" hidden>
+  <strong>还没有收藏</strong>
+  读到喜欢的表达，选中后点「收藏」就存在这里了。
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/favorites.js') }}"></script>
+{% endblock %}

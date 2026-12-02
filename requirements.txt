@@ -1,0 +1,5 @@
+# 最小依赖：本地 SQLite 模式 + 云端单端口发布，只需要 Flask 与 waitress。
+# PostgreSQL 多租户模式（serve.py）额外需要的依赖随项目自带的 .deps 提供，
+# 不列在这里，以免发布平台把项目误判为「依赖外部数据库」而拒绝上线。
+flask>=3.0
+waitress>=3.0,<4

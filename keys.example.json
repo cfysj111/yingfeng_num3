@@ -1,0 +1,8 @@
+{
+  "_说明": "把这个文件复制成 keys.json，填上自己的 key。keys.json 已被 .gitignore 忽略，不会提交。",
+  "_优先级": "环境变量 DEEPSEEK_API_KEY > keys.json > 网页设置里填的（网页里填的只存在浏览器）",
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-chat",
+  "api_key": ""
+}

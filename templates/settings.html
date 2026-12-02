@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}设置 · 迎风三号{% endblock %}
+
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>设置</h1>
+    <p>词表决定"从哪些词里抽目标词"，模型决定"生成和解释的质量"。</p>
+  </div>
+</div>
+
+<div class="section">
+  <h2>要背的词表</h2>
+  <p class="desc">
+    可以多选。合并去重后，系统只从「词频排名 2000–10000」这一层抽词——也就是"认识但不够熟"的那部分，
+    而不是 the / people / work 这种你早就会的。
+  </p>
+  <div class="check-list" id="listBox"></div>
+  <div class="hint muted" id="listHint" style="margin-top:10px;font-size:12px"></div>
+</div>
+
+<div class="section">
+  <h2>模型</h2>
+  {% if platform_ai %}
+  <p class="desc">模型服务由平台提供。生成会发送目标词、义项和主题；句中解释与分析会发送所选句子。请确认有权处理这些内容。供应商的数据保留规则由管理员公布。</p>
+  <p id="aiUsage" class="muted">正在读取今日用量…</p>
+  <p>文章会标注 AI 来源；生成结果仍需自行核对。</p>
+  {% else %}
+  <p class="desc">
+    用 OpenAI 兼容的接口（DeepSeek、通义、Kimi、硅基流动都行）。<br>
+    <strong>API Key 只存在你这个浏览器里</strong>，每次请求现用现发，不写数据库、不写日志。
+  </p>
+
+  <div class="row">
+    <div class="field">
+      <label for="provider">服务商</label>
+      <select id="provider"></select>
+    </div>
+    <div class="field">
+      <label for="model">模型名</label>
+      <input type="text" id="model" placeholder="deepseek-chat">
+    </div>
+  </div>
+
+  <div class="field">
+    <label for="baseUrl">接口地址（base_url）</label>
+    <input type="text" id="baseUrl" placeholder="https://api.deepseek.com">
+    <div class="hint">留空使用所选服务商的默认地址。地址不用带 /chat/completions。</div>
+  </div>
+
+  <div class="field">
+    <label for="apiKey">API Key</label>
+    <input type="password" id="apiKey" placeholder="sk-…" autocomplete="off">
+    <div class="hint">存在 localStorage（键名 yf.apiKey），清浏览器数据会丢，换机器要重填。</div>
+  </div>
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn primary" id="saveLlm">保存</button>
+    <button class="btn" id="testLlm">测试连接</button>
+    <span class="muted" id="llmStatus" style="align-self:center;font-size:12.5px"></span>
+  </div>
+  {% endif %}
+</div>
+
+<div class="section">
+  <h2>数据</h2>
+  <p class="desc">
+    每个账号的数据独立保存。删除账号前请先导出；服务器历史备份按管理员设置的保留期限清理。
+  </p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <a class="btn" href="/api/export" download>导出全部数据</a>
+    <button class="btn" id="btnImport">导入备份</button>
+    <input type="file" id="importFile" accept="application/json" hidden>
+  </div>
+  <div class="muted" id="dataStats" style="margin-top:12px;font-size:12.5px"></div>
+</div>
+
+{% if auth_enabled %}
+<div class="section danger-zone">
+  <h2>账号</h2>
+  <p class="desc">删除账号会永久删除当前账号的文章、标注、复习记录、收藏和设置。请先导出备份。</p>
+  <label class="field"><span>当前密码</span><input id="deleteAccountPassword" type="password" autocomplete="current-password"></label>
+  <button class="btn danger" id="deleteAccount">永久删除账号</button>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/settings.js') }}"></script>
+{% endblock %}

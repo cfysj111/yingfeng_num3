@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · 迎风三号</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body class="auth-page">
+  <main class="auth-panel">
+    <a class="brand" href="/login"><span class="brand-mark">迎</span><span class="brand-text"><strong>迎风三号</strong><small>语境单词记忆</small></span></a>
+    <div class="auth-tabs" role="tablist">
+      <button type="button" class="on" data-auth-tab="login">登录</button>
+      <button type="button" data-auth-tab="register">邀请码注册</button>
+      <button type="button" data-auth-tab="recover">恢复账号</button>
+    </div>
+    <form id="authForm">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="32" required></label>
+      <label>密码<input name="password" type="password" autocomplete="current-password" minlength="12" required></label>
+      <label class="invite-field" hidden>邀请码<input name="invite" autocomplete="off"></label>
+      <label class="recovery-field" hidden>一次性恢复码<input name="recovery_code" autocomplete="off"><small>请联系管理员核实身份后获取；30 分钟内有效。</small></label>
+      <button class="btn primary" type="submit">登录</button>
+      <p id="authError" role="alert"></p>
+    </form>
+  </main>
+  <script>
+    (function () {
+      const form = document.getElementById("authForm");
+      const tabs = Array.from(document.querySelectorAll("[data-auth-tab]"));
+      const errorBox = document.getElementById("authError");
+      const submitButton = form.querySelector("button[type=submit]");
+      const savedName = sessionStorage.getItem("yf.lastUser");
+      if (savedName) form.querySelector("[name=username]").value = savedName;
+      let mode = "login";
+      let submitting = false;
+
+      tabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          mode = tab.dataset.authTab;
+          tabs.forEach(function (item) { item.classList.toggle("on", item === tab); });
+          form.querySelector(".invite-field").hidden = mode !== "register";
+          form.querySelector('.recovery-field').hidden = mode !== 'recover';
+          form.querySelector("[name=password]").autocomplete = mode === "register" ? "new-password" : "current-password";
+          submitButton.textContent = mode === "register" ? "创建账号" : (mode === 'recover' ? '重置密码' : '登录');
+          errorBox.textContent = "";
+        });
+      });
+
+      async function postAuth(values) {
+        const response = await fetch("/api/auth/" + mode, {
+          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(values)
+        });
+        const data = await response.json().catch(function () { return {}; });
+        return { ok: response.ok && data.success, error: data.error || "" };
+      }
+
+      async function refreshToken() {
+        const response = await fetch("/api/auth/csrf", { headers: {"Accept": "application/json"} });
+        const data = await response.json().catch(function () { return {}; });
+        if (!data.csrf) return "";
+        form.querySelector("[name=csrf]").value = data.csrf;
+        return data.csrf;
+      }
+
+      form.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        if (submitting) return;
+        submitting = true;
+        submitButton.disabled = true;
+        errorBox.textContent = "";
+        const values = Object.fromEntries(new FormData(form));
+        sessionStorage.setItem("yf.lastUser", values.username || "");
+        try {
+          let result = await postAuth(values);
+          if (!result.ok && String(result.error).indexOf("过期") >= 0) {
+            // 页面里的 token 与浏览器 cookie 对不上时，换一张新表自动重试一次，
+            // 不让用户自己猜"过期"是什么意思。
+            const token = await refreshToken();
+            if (token) {
+              values.csrf = token;
+              result = await postAuth(values);
+            }
+          }
+          if (!result.ok) throw new Error(result.error || "请求失败");
+          if (mode === 'recover') { location.assign('/login'); return; }
+          sessionStorage.removeItem("yf.lastUser");
+          location.assign("/");
+        } catch (error) {
+          let message = error.message;
+          if (String(message).indexOf("过期") >= 0) {
+            message += "（若反复出现：请允许本站保存 cookie，并用 http://127.0.0.1:5175 打开，不要用 localhost 或无痕窗口）";
+          }
+          errorBox.textContent = message;
+          submitButton.disabled = false;
+          submitting = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}生词队列 · 迎风三号{% endblock %}
+
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>生词队列</h1>
+    <p>读完后取消标注记为软掌握；“移出队列”清除当前标注并取消复习，收藏与历史保留。</p>
+  </div>
+  <div class="muted" id="queueSummary"></div>
+</div>
+
+<div class="tabs" id="tabs"></div>
+<div class="word-grid" id="grid"></div>
+
+<div class="empty" id="queueEmpty" hidden>
+  <strong>队列还是空的</strong>
+  去文章里选中一个不认识的词，点「标记生词」就行。
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/queue.js') }}"></script>
+{% endblock %}

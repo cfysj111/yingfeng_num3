@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}阅读 · 迎风三号{% endblock %}
+
+{% block rail %}
+<div class="rail-tools">
+  <button class="btn sm" id="btnPaste">粘贴文章</button>
+  <button class="btn sm ghost" id="btnSample">示例</button>
+  <button class="btn sm ghost" id="btnGenerate">生成</button>
+</div>
+<div class="article-list" id="articleList"></div>
+{% endblock %}
+
+{% block main %}
+<div class="reader" id="readerWrap">
+
+  <div class="empty" id="emptyState">
+    <strong>还没有文章</strong>
+    点左边的「粘贴文章」把你正在读的东西放进来，<br>
+    或者点「示例」先看看这东西怎么用。
+  </div>
+
+  <div id="readerView" hidden>
+    <div class="reader-head">
+      <h1 id="artTitle"></h1>
+      <div class="reader-meta" id="artMeta"></div>
+      <div class="reader-actions">
+        <button class="btn sm primary" id="btnFinish">读完了</button>
+        <button class="btn sm" id="btnReopen">标记为未读</button>
+        <button class="btn sm" id="btnEdit">编辑文章</button>
+        <button class="btn sm danger" id="btnDelete">删除</button>
+      </div>
+    </div>
+
+    <article class="prose" id="articleBody"></article>
+
+    <details class="target-list" id="targetBox" hidden>
+      <summary>本文的目标词（<span id="targetCount">0</span>）· 读完后自检用，点开看</summary>
+      <div class="words" id="targetWords"></div>
+      <div id="targetReviews"></div>
+    </details>
+
+    <div class="tip">
+      选中单词可以查词、标记生词或收藏；选中句子可请求 AI 分析主干与从句。<br>
+      标记过的词会进复习队列。阅读中遇到一个词本身，不代表已经掌握。
+    </div>
+  </div>
+</div>
+
+<!-- 选中后的浮动工具条 -->
+<div class="sel-bar" id="selBar"></div>
+
+<!-- 查词面板 -->
+<aside class="panel" id="lookupPanel">
+  <div class="panel-head">
+    <div>
+      <h2 id="lookupWord">—</h2>
+      <div class="sub" id="lookupSub"></div>
+    </div>
+    <button class="panel-close" id="lookupClose" title="关闭">×</button>
+  </div>
+  <div class="panel-body" id="lookupBody"></div>
+</aside>
+
+<!-- 粘贴文章 -->
+<div class="modal-mask" id="pasteMask">
+  <div class="modal">
+    <h3>粘贴一篇文章</h3>
+    <p class="desc">英文原文即可。标题留空会自动取第一行。</p>
+    <div class="field">
+      <label for="pasteTitle">标题（可选）</label>
+      <input type="text" id="pasteTitle" placeholder="比如：The Economist · 2026-11">
+    </div>
+    <div class="field paste-box">
+      <label for="pasteText">正文</label>
+      <textarea id="pasteText" placeholder="把英文文章粘在这里……"></textarea>
+    </div>
+    <div class="field">
+      <label for="articleFile">导入 TXT 或 Markdown</label>
+      <input type="file" id="articleFile" accept=".txt,.md,.markdown,text/plain,text/markdown">
+    </div>
+    <div class="field" id="historyField" hidden>
+      <button class="btn sm" id="btnHistory">查看历史版本</button>
+      <div id="revisionList" class="revision-list" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="pasteCancel">取消</button>
+      <button class="btn primary" id="pasteSave">保存并打开</button>
+    </div>
+  </div>
+</div>
+
+<!-- 生成文章 -->
+<div class="modal-mask" id="genMask">
+  <div class="modal">
+    <h3>用生词生成一篇新文章</h3>
+    <p class="desc">
+      会从「生词队列」里挑还没掌握的词，让模型写一篇新的文章带你在新语境里再遇到它们。
+      需要先在设置里填模型 API Key。
+    </p>
+    <div class="row">
+      <div class="field">
+        <label for="genCount">目标词数</label>
+      <input type="number" id="genCount" min="1" max="8" value="6">
+      </div>
+      <div class="field">
+        <label for="genLength">篇幅（词）</label>
+        <input type="number" id="genLength" min="250" max="1000" value="400">
+      </div>
+    </div>
+    <div class="field">
+      <label>从生词队列挑（点一下加入，再点移除）</label>
+      <div class="pick-list" id="genPickList"><span class="muted">正在读队列……</span></div>
+    </div>
+    <div class="field">
+      <label for="genTargets">目标词（也可以手打，每行一个或逗号分隔）</label>
+      <textarea id="genTargets" rows="2" placeholder="留空时优先从待复习队列选择"></textarea>
+    </div>
+    <div class="field">
+      <label>目标含义（可选，点选；可多选）</label>
+      <div class="sense-picker" id="genSensePicker">
+        <div class="hint">选了目标词后，这里会列出它在词表里的所有可能含义。</div>
+      </div>
+      <details class="sense-manual">
+        <summary>或者手动写「单词: 含义」</summary>
+        <textarea id="genSenses" rows="2" placeholder="determine: 查明、确定"></textarea>
+      </details>
+    </div>
+    <div class="field">
+      <label for="genTopic">题材</label>
+      <input type="text" id="genTopic" placeholder="比如：一座小城的雨天 / 复古游戏机的故事" value="a small everyday incident">
+    </div>
+    <div id="genResult" class="muted" style="font-size:12.5px;line-height:1.7"></div>
+    <div class="modal-foot">
+      <button class="btn" id="genCancel">取消</button>
+      <button class="btn" id="genOpen" hidden>打开文章</button>
+      <button class="btn primary" id="genGo">生成</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/reader.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,1068 @@
+# -*- coding: utf-8 -*-
+"""迎风三号 · 语境单词记忆 —— Flask 后端。
+
+第 1 周的范围：能读、能标、能查、能导出。
+
+    GET  /                      阅读器
+    GET  /queue                 生词队列
+    GET  /favorites             表达库（收藏）
+    GET  /settings              设置
+
+    GET  /api/bootstrap         页面初始化要用的一切
+    GET  /api/articles          文章列表
+    POST /api/articles          新增文章（粘贴 / 导入）
+    GET  /api/articles/<id>     文章详情（含分词与已有标注）
+    DEL  /api/articles/<id>     删除文章
+    POST /api/articles/<id>/finish   标记"读完了"
+    POST /api/annotate          标注 / 取消 / 收藏
+    GET  /api/queue             生词队列
+    GET  /api/favorites         收藏列表
+    POST /api/favorites/remove  删除收藏
+    GET  /api/lookup            查词
+    POST /api/explain           让模型解释"在句中的意思"
+    POST /api/settings          保存设置
+    GET  /api/export            导出全部数据
+    POST /api/import            导入数据
+    POST /api/generate          生成一篇新文章（第 2 周功能，先接上）
+
+安全约定：**API Key 永远只存在浏览器 localStorage 里**，
+随请求体发给后端转瞬即用，不落库、不写日志。
+"""
+
+from __future__ import annotations
+
+import json
+import hmac
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import webbrowser
+from datetime import timedelta
+from typing import Optional
+
+from flask import Flask, jsonify, request, render_template, Response, session, redirect, url_for, g
+from werkzeug.exceptions import HTTPException
+
+from yingfeng import checker as checker_mod
+from yingfeng import db, dicts, freq, generator, lemma as lemma_mod
+from yingfeng import llm as llm_mod, prompts, control, storage, ai_service
+from yingfeng import states, tokenizer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
+
+# 改代码后记得改这个标记：页面和启动横幅都会显示它，
+# 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
+APP_BUILD = "v2.0-dev3 · 2026-12-01"
+
+app = Flask(__name__)
+app.json.ensure_ascii = False
+app.config["JSON_SORT_KEYS"] = False
+AUTH_ENABLED = os.environ.get("YINGFENG_AUTH_ENABLED", "0") == "1"
+PLATFORM_AI_ENABLED = os.environ.get('PLATFORM_AI_ENABLED','0')=='1'
+DEFAULT_INVITE_CODE = "YF-LOCAL-2026"
+SESSION_SECRET_PATH = os.path.join(BASE_DIR, ".session-secret")
+LOGIN_FAILURES = {}
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_FAILURES = 5
+
+
+def _local_session_secret() -> str:
+    """会话密钥落盘：重启或多开时用同一把，已经打开的登录表单不会莫名作废。"""
+    try:
+        with open(SESSION_SECRET_PATH, "r", encoding="utf-8") as handle:
+            saved = handle.read().strip()
+        if len(saved) >= 32:
+            return saved
+    except OSError:
+        pass
+    from secrets import token_urlsafe
+    saved = token_urlsafe(48)
+    try:
+        with open(SESSION_SECRET_PATH, "w", encoding="utf-8") as handle:
+            handle.write(saved)
+    except OSError:
+        pass
+    return saved
+
+
+def invite_code() -> str:
+    return (os.environ.get("YINGFENG_INVITE_CODE") or DEFAULT_INVITE_CODE).strip()
+
+
+def legacy_owner_id() -> Optional[int]:
+    """旧版浏览器配置该归谁：第一个真实账号（它接管了旧的单用户数据）。"""
+    if not AUTH_ENABLED:
+        return None
+    try:
+        return db.first_invited_user_id()
+    except sqlite3.Error:
+        return None
+
+
+app.secret_key = os.environ.get("YINGFENG_SESSION_SECRET") or _local_session_secret()
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                  MAX_CONTENT_LENGTH=2 * 1024 * 1024, PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+                  SESSION_COOKIE_SECURE=os.environ.get("YINGFENG_HTTPS", "0") == "1")
+
+if AUTH_ENABLED:
+    db.init_accounts()
+else:
+    db.init_db()
+
+
+#: CSRF 用"双提交 cookie"：表单里的 token 与浏览器 cookie 里的 token 比对。
+#: 不用 session 存 token，是因为 session 依赖签名密钥——服务重启换了密钥、
+#: 页面被缓存、或浏览器没带上 session cookie 时，token 就丢了，用户只会看到
+#: "表单已过期"，怎么刷新都进不去。cookie 与页面是同一次响应发出的，天然一致。
+CSRF_COOKIE = "yf_csrf"
+
+
+def csrf_token() -> str:
+    token = (request.cookies.get(CSRF_COOKIE) or "").strip()
+    if len(token) >= 20:
+        return token
+    # 同一次请求里可能被调用两次（路由 + 模板上下文），必须返回同一个值，
+    # 否则表单里写 A、cookie 里存 B，永远对不上。
+    token = getattr(g, "new_csrf", None)
+    if token:
+        return token
+    from secrets import token_urlsafe
+    token = token_urlsafe(32)
+    g.new_csrf = token
+    return token
+
+
+def csrf_ok(submitted) -> bool:
+    expected = (request.cookies.get(CSRF_COOKIE) or "").strip()
+    return bool(expected) and hmac.compare_digest(str(submitted or ""), expected)
+
+
+def csrf_error_message() -> str:
+    """区分两种失败：没带 cookie（浏览器没存）还是 token 过期（页面放旧了）。"""
+    if not (request.cookies.get(CSRF_COOKIE) or "").strip():
+        return "浏览器没有带上 cookie，请允许本站保存 cookie 后重试（不要用无痕窗口）"
+    return "表单已过期，请刷新后重试"
+
+
+@app.after_request
+def attach_csrf_cookie(response):
+    token = getattr(g, "new_csrf", None)
+    if token:
+        response.set_cookie(CSRF_COOKIE, token, max_age=60 * 60 * 24 * 30,
+                            httponly=True, samesite="Lax",
+                            secure=os.environ.get("YINGFENG_HTTPS", "0") == "1")
+    if request.path.startswith('/api/') or request.path=='/login':
+        response.headers['Cache-Control']='no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['X-Frame-Options']='DENY'
+    response.headers['Referrer-Policy']='same-origin'
+    if response.status_code>=500:
+        app.logger.error(json.dumps({'event':'alert','type':'request_failed','status':response.status_code,
+                                     'route':request.url_rule.rule if request.url_rule else 'unknown'}))
+    return response
+
+
+@app.errorhandler(Exception)
+def safe_error(exc):
+    if isinstance(exc,HTTPException):
+        return fail('请求无效或超过大小限制',exc.code)
+    # Never log bodies, credentials, model responses, DB URLs or exception text.
+    app.logger.error(json.dumps({'event':'internal_error','type':type(exc).__name__}))
+    return fail('服务暂时不可用，请稍后重试',500)
+
+
+@app.before_request
+def authenticate_request():
+    if not AUTH_ENABLED:
+        return
+    if request.method in ('POST','PUT','PATCH','DELETE'):
+        origin=request.headers.get('Origin')
+        if (origin and origin != request.host_url.rstrip('/')) or request.headers.get('Sec-Fetch-Site')=='cross-site':
+            return fail('请从本站页面提交请求',403)
+    if request.endpoint in ("login", "auth_login", "auth_register", "auth_recover", "auth_csrf", "static", "health_live", "health_ready"):
+        return
+    if request.path.startswith("/api/") and request.method in ("POST", "PUT", "DELETE") \
+            and request.mimetype != "application/json":
+        return fail("写入接口只接受 JSON 请求", 415)
+    user_id = session.get("user_id")
+    if user_id and control.session_version(int(user_id)) != session.get('auth_version', 1):
+        session.clear()
+        user_id = None
+    if not user_id:
+        if request.path.startswith("/api/"):
+            return fail("请先登录", 401)
+        return redirect(url_for("login"))
+    g.user_token = db.CURRENT_USER.set(int(user_id))
+
+
+@app.teardown_request
+def reset_user_context(_error=None):
+    token = getattr(g, "user_token", None)
+    if token is not None:
+        db.CURRENT_USER.reset(token)
+
+
+@app.route("/login", methods=["GET"])
+def login():
+    return render_template("login.html", csrf=csrf_token())
+
+
+@app.route("/api/auth/csrf")
+def auth_csrf():
+    """页面放太久、token 对不上时，前端可以换一张新表再来一次。"""
+    return ok(csrf=csrf_token())
+
+
+@app.route("/api/auth/register", methods=["POST"])
+def auth_register():
+    if not AUTH_ENABLED:
+        return fail("账号模式未启用", 404)
+    data = body()
+    if not csrf_ok(data.get("csrf")):
+        return fail(csrf_error_message(), 400)
+    permitted, wait = control.rate_limit('register:' + (request.remote_addr or ''), 10, 300)
+    if not permitted:
+        return fail('注册过于频繁，请稍后重试', 429, retry_after=wait)
+    invite = invite_code()
+    if not invite or not hmac.compare_digest(str(data.get("invite") or ""), invite):
+        return fail("邀请码无效", 403)
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    if not re.fullmatch(r"[a-z0-9_]{3,32}", username):
+        return fail("用户名只能用 3–32 位小写字母、数字或下划线", 400)
+    if not 12 <= len(password) <= 256:
+        return fail("密码需为 12–256 位", 400)
+    user_id = db.create_user(username, password)
+    if user_id is None:
+        return fail("这个用户名已经被占用了", 400)
+    if db.registered_user_count() == 1:
+        db.adopt_local_database(user_id)
+    token = db.CURRENT_USER.set(user_id)
+    try:
+        db.init_db()
+    finally:
+        db.CURRENT_USER.reset(token)
+    session.clear()
+    session["user_id"] = user_id
+    session["username"] = username
+    session['auth_version'] = control.session_version(user_id)
+    session.permanent = True
+    return ok()
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    if not AUTH_ENABLED:
+        return fail("账号模式未启用", 404)
+    data = body()
+    if not csrf_ok(data.get("csrf")):
+        return fail(csrf_error_message(), 400)
+    username = str(data.get("username") or "").strip()
+    if len(str(data.get('password') or '')) > 256 or len(username) > 32:
+        return fail('账号或密码长度无效', 400)
+    account_bucket='login:' + (request.remote_addr or '') + ':' + username.lower()
+    permitted, wait = control.rate_limit(account_bucket, 5, 300, consume=False)
+    ip_permitted, _ = control.rate_limit('login-ip:' + (request.remote_addr or ''), 30, 300)
+    if not permitted or not ip_permitted:
+        return fail('登录尝试过多，请稍后重试', 429, retry_after=wait)
+    user_id = db.authenticate_user(username, str(data.get("password") or ""))
+    if user_id is None:
+        control.rate_limit(account_bucket,5,300)
+        return fail("用户名或密码错误", 401)
+    control.clear_rate_limit(account_bucket)
+    session.clear()
+    session["user_id"] = user_id
+    session["username"] = username.lower()
+    session['auth_version'] = control.session_version(user_id)
+    session.permanent = True
+    return ok()
+
+
+@app.route('/api/auth/recover', methods=['POST'])
+def auth_recover():
+    if not AUTH_ENABLED:
+        return fail('账号模式未启用',404)
+    data = body()
+    if not csrf_ok(data.get('csrf')):
+        return fail(csrf_error_message(),400)
+    allowed, wait = control.rate_limit('recovery:' + (request.remote_addr or ''), 5, 300)
+    if not allowed:
+        return fail('恢复尝试过多，请稍后重试',429,retry_after=wait)
+    if not control.reset_password(str(data.get('username') or ''),str(data.get('recovery_code') or ''),str(data.get('password') or '')):
+        return fail('恢复码无效、已使用或已过期，或新密码长度不符合要求',400)
+    session.clear()
+    return ok()
+
+
+@app.route('/api/usage')
+def api_usage():
+    if not AUTH_ENABLED:
+        return ok(usage=None)
+    return ok(usage=control.usage(db.current_user_id()))
+
+
+@app.route('/api/tasks/<task_id>')
+def api_task_status(task_id):
+    if not re.fullmatch(r'[a-f0-9]{32}',task_id):
+        return fail('任务不存在',404)
+    item=control.task_status(db.current_user_id(),task_id) if AUTH_ENABLED else None
+    return ok(task=item) if item else fail('任务不存在',404)
+
+
+@app.route('/health/live')
+def health_live():
+    return ok(status='alive',build=APP_BUILD)
+
+
+@app.route('/health/ready')
+def health_ready():
+    try:
+        conn=storage.connect_accounts(db._accounts_path()) if AUTH_ENABLED else db.get_conn()
+        try:
+            conn.execute('SELECT 1')
+        finally:
+            conn.close()
+        return ok(status='ready')
+    except Exception:
+        return fail('数据库暂不可用',503)
+
+
+@app.route("/api/auth/delete", methods=["POST"])
+def auth_delete():
+    if not AUTH_ENABLED:
+        return fail("账号模式未启用", 404)
+    data = body()
+    if not csrf_ok(data.get("csrf")):
+        return fail(csrf_error_message(), 400)
+    user_id = int(session.get("user_id") or 0)
+    if user_id <= 1 or not db.authenticate_user(session.get("username", ""), str(data.get("password") or "")) == user_id:
+        return fail("当前密码不正确", 403)
+    db.delete_user(user_id)
+    session.clear()
+    return ok(deleted=True)
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    if not csrf_ok(request.form.get("csrf")):
+        return fail(csrf_error_message(), 400)
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.context_processor
+def auth_template_context():
+    return {"auth_enabled": AUTH_ENABLED, "auth_csrf": csrf_token(),
+            "platform_ai": PLATFORM_AI_ENABLED,
+            "current_username": session.get("username") or db.username_of(session.get("user_id") or 0)}
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+def ok(**kw):
+    payload = {"success": True}
+    payload.update(kw)
+    return jsonify(payload)
+
+
+def fail(message: str, status: int = 400, **kw):
+    payload = {"success": False, "error": message}
+    payload.update(kw)
+    return jsonify(payload), status
+
+
+def model_config(**kwargs):
+    return ai_service.server_config() if PLATFORM_AI_ENABLED else llm_mod.resolve_config(**kwargs)
+
+
+def body() -> dict:
+    value = request.get_json(silent=True)
+    return value if isinstance(value, dict) else {}
+
+
+def load_sample_text() -> str:
+    if os.path.exists(SAMPLE_PATH):
+        try:
+            with open(SAMPLE_PATH, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            pass
+    return ""
+
+
+def article_payload(article: dict) -> dict:
+    """给阅读器的完整数据：原文 + token 序列 + 已有标注 + 段落区间。"""
+    text = article.get("content", "")
+    tokens = tokenizer.tokenize(text)
+    annotations = db.get_annotations(article["id"])
+    return {
+        "article": {k: v for k, v in article.items() if k != "content"},
+        "text": text,
+        "tokens": [
+            {"i": t.i, "s": t.surface, "l": t.lemma, "a": t.start, "b": t.end,
+             "w": 1 if t.is_word else 0}
+            for t in tokens
+        ],
+        "paragraphs": tokenizer.split_paragraphs(text),
+        "annotations": annotations,
+        "reviews": db.article_reviews(article["id"]),
+        "word_count": tokenizer.count_words(text),
+    }
+
+
+def state_after(event_action: str, lemma: str, **kw) -> Optional[dict]:
+    """执行状态迁移并落库。"""
+    current = db.get_state(lemma)
+    if event_action == "unknown":
+        new_state = states.on_mark_unknown(current, lemma)
+    elif event_action == "unmark":
+        new_state = states.on_unmark(current, lemma)
+    elif event_action == "exposure":
+        new_state = states.on_exposure(current, lemma, bool(kw.get("marked")))
+    elif event_action in ("review_correct", "review_unsure"):
+        new_state = states.on_review(current, lemma, event_action == "review_correct")
+    else:
+        return current
+    db.upsert_state(new_state)
+    return new_state
+
+
+# ---------------------------------------------------------------------------
+# 页面
+# ---------------------------------------------------------------------------
+@app.route("/")
+def page_reader():
+    return render_template("reader.html", active="reader")
+
+
+@app.route("/queue")
+def page_queue():
+    return render_template("queue.html", active="queue")
+
+
+@app.route("/favorites")
+def page_favorites():
+    return render_template("favorites.html", active="favorites")
+
+
+@app.route("/settings")
+def page_settings():
+    return render_template("settings.html", active="settings")
+
+
+# ---------------------------------------------------------------------------
+# 初始化 / 设置
+# ---------------------------------------------------------------------------
+@app.route("/api/bootstrap")
+def api_bootstrap():
+    reg = freq.load_registry()
+    settings = db.get_settings()
+    selected = db.selected_lists()
+    pool = reg.candidates(selected) if selected else []
+    return ok(
+        build=APP_BUILD,
+        user_id=db.current_user_id(),
+        username=session.get("username") or db.username_of(session.get("user_id") or 0),
+        auth_enabled=AUTH_ENABLED,
+        platform_ai=PLATFORM_AI_ENABLED,
+        legacy_owner_id=legacy_owner_id(),
+        settings=settings,
+        lists=reg.list_meta(),
+        selected_lists=selected,
+        pool_size=len(pool),
+        has_wordlists=bool(reg.ranks or reg.lists),
+        stats=db.stats(),
+        status_labels=states.STATUS_LABELS,
+        default_provider=llm_mod.PROVIDERS.get(settings.get("llm_provider", "deepseek"), {}),
+        providers=list(llm_mod.PROVIDERS.keys()),
+    )
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
+def api_settings():
+    if request.method == "GET":
+        return ok(settings=db.get_settings())
+    data = body()
+    allowed = {"lists", "difficulty", "target_count"} if PLATFORM_AI_ENABLED else {
+        "lists", "llm_provider", "llm_model", "llm_base_url", "difficulty", "target_count"}
+    values = {k: v for k, v in data.items() if k in allowed}
+    if "lists" in values and isinstance(values["lists"], list):
+        values["lists"] = ",".join(values["lists"])
+    db.set_settings(values)
+    return ok(settings=db.get_settings())
+
+
+# ---------------------------------------------------------------------------
+# 文章
+# ---------------------------------------------------------------------------
+@app.route("/api/articles", methods=["GET", "POST"])
+def api_articles():
+    if request.method == "GET":
+        return ok(articles=db.list_articles())
+
+    data = body()
+    content = (data.get("content") or "").strip()
+    if not content:
+        return fail("文章内容不能为空")
+    if len(content) > 60000:
+        return fail("文章太长（超过 6 万字符），请拆开导入")
+
+    title = (data.get("title") or "").strip() or _guess_title(content)
+    article_id, duplicate = db.create_article(
+        title=title,
+        content=content,
+        source=(data.get("source") or "paste"),
+        targets=data.get("targets") or [],
+        meta=data.get("meta") or {},
+    )
+    return ok(id=article_id, duplicate=duplicate, title=title)
+
+
+@app.route("/api/articles/<int:article_id>", methods=["GET", "PUT", "DELETE"])
+def api_article(article_id: int):
+    if request.method == "DELETE":
+        removed = db.delete_article(article_id)
+        if not removed:
+            return fail("文章不存在", 404)
+        return ok()
+
+    if request.method == "PUT":
+        data = body()
+        title = (data.get("title") or "").strip()
+        content = (data.get("content") or "").strip()
+        if not content:
+            return fail("文章内容不能为空")
+        if len(content) > 60000:
+            return fail("文章太长（超过 6 万字符），请拆开编辑")
+        try:
+            old_marks = db.get_annotations(article_id)
+            article = db.update_article(article_id, title or _guess_title(content), content)
+        except sqlite3.IntegrityError:
+            return fail("已有相同正文的文章，请直接打开该文章", 409)
+        if article is None:
+            return fail("文章不存在", 404)
+        _restore_annotations(article_id, content, old_marks)
+        return ok(article=article)
+
+    article = db.get_article(article_id)
+    if article is None:
+        return fail("文章不存在", 404)
+    db.touch_article(article_id)
+    return ok(**article_payload(article))
+
+
+@app.route("/api/articles/<int:article_id>/finish", methods=["POST"])
+def api_finish(article_id: int):
+    data = body()
+    before = db.get_article(article_id)
+    if before is None:
+        return fail("文章不存在", 404)
+    if not db.finish_article(article_id, int(data.get("seconds") or 0)):
+        return fail("文章不存在", 404)
+    if not before.get("finished_at") and before.get("source") == "generated":
+        marked = {item["lemma"] for item in db.get_annotations(article_id)}
+        actual = checker_mod.check(before["content"], before.get("targets") or [],
+                                   checker_mod.CheckConfig(allow_family=False))
+        covered = {item.target for item in actual.matches if item.mode in ("exact", "inflection")}
+        for word in dict.fromkeys(before.get("targets") or []):
+            word = lemma_mod.normalize(word)
+            if not word or word not in covered or db.has_article_exposure(article_id, word):
+                continue
+            db.log_event(word, "exposure", article_id, source="generated", marked=word in marked)
+            state_after("exposure", word, marked=word in marked)
+    return ok()
+
+
+@app.route("/api/articles/<int:article_id>/progress", methods=["POST"])
+def api_article_progress(article_id: int):
+    position = body().get("position", 0)
+    try:
+        position = max(0, min(int(position), 10_000_000))
+    except (TypeError, ValueError):
+        return fail("阅读位置格式无效")
+    return ok() if db.save_read_position(article_id, position) else fail("文章不存在", 404)
+
+
+@app.route("/api/articles/<int:article_id>/revisions")
+def api_article_revisions(article_id: int):
+    if db.get_article(article_id, with_content=False) is None:
+        return fail("文章不存在", 404)
+    return ok(revisions=db.article_revision_list(article_id))
+
+
+@app.route("/api/articles/<int:article_id>/revisions/<int:revision_no>")
+def api_article_revision(article_id: int, revision_no: int):
+    if db.get_article(article_id, with_content=False) is None:
+        return fail("文章不存在", 404)
+    revision = db.get_article_revision(article_id, revision_no)
+    return ok(revision=revision) if revision else fail("文章版本不存在", 404)
+
+
+@app.route("/api/articles/<int:article_id>/reopen", methods=["POST"])
+def api_reopen(article_id: int):
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE articles SET finished_at = NULL, read_seconds = 0 WHERE id = ?",
+            (article_id,))
+        conn.commit()
+        if not cur.rowcount:
+            return fail("文章不存在", 404)
+        return ok()
+    finally:
+        conn.close()
+
+
+@app.route("/api/sample", methods=["POST"])
+def api_sample():
+    text = load_sample_text()
+    if not text:
+        return fail("示例文章缺失（data/sample_article.txt）", 500)
+    title = "示例 · The Bakery on the Corner"
+    article_id, duplicate = db.create_article(title=title, content=text, source="sample")
+    return ok(id=article_id, duplicate=duplicate, title=title)
+
+
+def _guess_title(content: str) -> str:
+    first_line = content.strip().splitlines()[0] if content.strip() else ""
+    first_line = first_line.strip()
+    if 0 < len(first_line) <= 60:
+        return first_line
+    words = content.split()[:8]
+    return " ".join(words) + "…" if words else "未命名文章"
+
+
+# ---------------------------------------------------------------------------
+# 标注
+# ---------------------------------------------------------------------------
+@app.route("/api/annotate", methods=["POST"])
+def api_annotate():
+    data = body()
+    action = (data.get("action") or "").strip()
+    article_id = data.get("article_id")
+    lemma = lemma_mod.normalize(data.get("lemma") or "")
+    surface = (data.get("surface") or "").strip()
+    char_start = int(data.get("char_start") if data.get("char_start") is not None else -1)
+    char_end = int(data.get("char_end") if data.get("char_end") is not None else -1)
+    sentence = (data.get("sentence") or "").strip()
+
+    if action not in ("unknown", "unmark", "favorite", "unfavorite", "remove_from_queue"):
+        return fail("未知的标注动作")
+    if not lemma:
+        return fail("缺少单词")
+
+    article = db.get_article(article_id) if article_id else None
+    title = article["title"] if article else ""
+    source = article["source"] if article else ""
+
+    if action == "remove_from_queue":
+        db.remove_word_annotations(lemma)
+        db.log_event(lemma, "remove_from_queue", source="queue")
+        # 走重放而不是直接改状态：移出事件同时是历史的分界线，
+        # 保证"移出 → 再标注 → 再取消"不会把旧状态翻出来。
+        state = db.replay_word_state(lemma)
+        return ok(state=state, marked=False, favorite=_is_favorite(lemma))
+
+    if action in ("unknown", "unmark") and article is None:
+        return fail("文章不存在", 404)
+
+    # 句子由前端算好传过来；万一没传（或从队列直接操作），后端补上
+    if not sentence and article and char_start >= 0:
+        sentence = tokenizer.sentence_at(article.get("content", ""), char_start, char_end)
+
+    if action == "unknown":
+        if _is_marked(article_id, lemma):
+            return ok(state=db.get_state(lemma), marked=True, favorite=_is_favorite(lemma))
+        db.add_annotation(article_id, lemma, surface, char_start, char_end, sentence)
+        db.log_event(lemma, "unknown", article_id, surface, char_start, char_end, sentence, source)
+        state = state_after("unknown", lemma)
+        return ok(state=state, marked=True, favorite=_is_favorite(lemma))
+
+    if action == "unmark":
+        if not _is_marked(article_id, lemma):
+            return ok(state=db.get_state(lemma), marked=False, favorite=_is_favorite(lemma))
+        db.remove_annotation(article_id, lemma)
+        event = "soft_known" if article.get("finished_at") else "unmark_pending"
+        db.log_event(lemma, event, article_id, surface, char_start, char_end, sentence, source)
+        state = db.replay_word_state(lemma)
+        return ok(state=state, marked=False, favorite=_is_favorite(lemma))
+
+    if action == "favorite":
+        db.add_favorite(lemma, surface, sentence, article_id, title)
+        db.log_event(lemma, "favorite", article_id, surface, char_start, char_end, sentence, source)
+        return ok(marked=_is_marked(article_id, lemma), favorite=True)
+
+    if action == "unfavorite":
+        db.remove_favorite(lemma, sentence or None)
+        db.log_event(lemma, "unfavorite", article_id, surface, char_start, char_end, sentence, source)
+        return ok(marked=_is_marked(article_id, lemma), favorite=False)
+
+
+@app.route("/api/review", methods=["POST"])
+def api_review():
+    data = body()
+    article_id = data.get("article_id")
+    lemma = lemma_mod.normalize(data.get("lemma") or "")
+    result = data.get("result")
+    if not lemma or result not in ("remembered", "unsure"):
+        return fail("请选择本次是否能理解")
+    article = db.get_article(article_id) if article_id else None
+    if not article or lemma not in {lemma_mod.normalize(w) for w in (article.get("targets") or [])}:
+        return fail("该词不属于这篇文章的复习目标", 400)
+    if not article.get("finished_at"):
+        return fail("请先完成阅读，再反馈这次的理解情况")
+    check = checker_mod.check(article["content"], [lemma], checker_mod.CheckConfig(allow_family=False))
+    if check.strict_hit_rate < 1:
+        return fail("这篇文章没有覆盖该目标词，暂不能记录自检")
+    if db.has_article_review(int(article_id), lemma):
+        return fail("这篇文章中已经记录过该词的自检结果")
+    action = "review_correct" if result == "remembered" else "review_unsure"
+    db.log_event(lemma, action, int(article_id), source="self_check")
+    state = state_after(action, lemma)
+    return ok(state=state, label=states.STATUS_LABELS.get(state["status"], state["status"]))
+
+
+def _is_favorite(lemma: str) -> bool:
+    return any(f["lemma"] == lemma for f in db.list_favorites())
+
+
+def _is_marked(article_id: Optional[int], lemma: str) -> bool:
+    if not article_id:
+        return False
+    return any(a["lemma"] == lemma for a in db.get_annotations(article_id))
+
+
+def _restore_annotations(article_id: int, content: str, marks: list[dict]) -> None:
+    """改完正文后，把仍然出现在新正文里的标注按新位置放回去。
+
+    ``db.update_article`` 会清空当前标注（旧快照留在上一版里）。如果不放回去，
+    这些词就变成"队列里还有、正文里却没标"的孤儿，在阅读器里再也取消不掉，
+    只能跑去队列点移出——那正是之前"取消后词还在队列里"的一个来源。
+    新正文里已经找不到的词不恢复，状态保留，可以在队列里移出。
+    """
+    if not marks:
+        return
+    pending = {}
+    for item in marks:
+        pending.setdefault(item["lemma"], item)
+    for token in tokenizer.tokenize(content):
+        if not token.is_word:
+            continue
+        key = lemma_mod.normalize(token.lemma or token.surface)
+        if key not in pending:
+            continue
+        item = pending.pop(key)
+        sentence = tokenizer.sentence_at(content, token.start, token.end)
+        db.add_annotation(article_id, key, item.get("surface") or token.surface,
+                          token.start, token.end, sentence)
+        if not pending:
+            break
+
+
+# ---------------------------------------------------------------------------
+# 队列 / 收藏
+# ---------------------------------------------------------------------------
+@app.route("/api/queue")
+def api_queue():
+    summary = db.queue_summary()
+    for w in summary["words"]:
+        w["cefr"] = freq.cefr_of(w["lemma"])
+        w["zh"] = freq.define(w["lemma"])
+        w["label"] = states.STATUS_LABELS.get(w["status"], w["status"])
+    return ok(**summary, labels=states.STATUS_LABELS, order=states.STATUSES)
+
+
+@app.route("/api/favorites", methods=["GET"])
+def api_favorites():
+    items = db.list_favorites()
+    for item in items:
+        item["zh"] = freq.define(item["lemma"])
+    return ok(favorites=items)
+
+
+@app.route("/api/favorites/remove", methods=["POST"])
+def api_favorite_remove():
+    data = body()
+    lemma = lemma_mod.normalize(data.get("lemma") or "")
+    if not lemma:
+        return fail("缺少单词")
+    removed = db.remove_favorite(lemma, data.get("sentence") or None)
+    db.log_event(lemma, "unfavorite")
+    return ok(removed=removed)
+
+
+# ---------------------------------------------------------------------------
+# 查词
+# ---------------------------------------------------------------------------
+@app.route("/api/senses")
+def api_senses():
+    """给生成弹窗用：一批词的"所有可能含义"，供用户点选目标义项。"""
+    raw = request.args.get("words") or ""
+    words = [lemma_mod.normalize(w) for w in re.split(r"[,\s，、;；]+", raw) if w.strip()]
+    words = [w for w in dict.fromkeys(words) if w][:20]
+    if not words:
+        return fail("缺少 words 参数")
+    reg = freq.load_registry()
+    payload = []
+    for word in words:
+        payload.append({
+            "lemma": word,
+            "zh": reg.define(word),
+            "senses": reg.senses(word),
+            "cefr": reg.cefr_of(word),
+            "lists": reg.lists_of(word),
+        })
+    return ok(words=payload)
+
+
+@app.route("/api/lookup")
+def api_lookup():
+    word = (request.args.get("word") or "").strip()
+    if not word:
+        return fail("缺少 word 参数")
+    payload = dicts.lookup(word)
+    payload["in_article"] = None
+    return ok(result=payload)
+
+
+@app.route("/api/explain", methods=["POST"])
+@ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
+def api_explain():
+    data = body()
+    word = (data.get("word") or "").strip()
+    sentence = (data.get("sentence") or "").strip()
+    if not word or not sentence:
+        return fail("缺少单词或句子")
+
+    api_key = (data.get("api_key") or "").strip()
+    cfg = model_config(
+        provider=data.get("provider") or None,
+        api_key=api_key or None,
+        model=data.get("model") or None,
+        base_url=data.get("base_url") or None,
+    )
+    if not llm_mod.has_key(cfg):
+        return fail("还没有配置模型 API Key，请到设置页填写", 400)
+    result = dicts.explain_in_context(word, sentence, llm_mod.make_client(cfg))
+    if not result.get("ok"):
+        return fail(result.get("error") or "解释失败", 502)
+    return ok(text=result["text"], cached=result.get("cached", False))
+
+
+@app.route("/api/analyze", methods=["POST"])
+@ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
+def api_analyze():
+    data = body()
+    sentence = (data.get("sentence") or "").strip()
+    if not sentence:
+        return fail("请先选择一个句子")
+    if len(sentence) > 1200:
+        return fail("句子过长，请缩短后再分析")
+    cfg = model_config(
+        provider=data.get("provider") or None,
+        api_key=(data.get("api_key") or "").strip() or None,
+        model=data.get("model") or None,
+        base_url=data.get("base_url") or None,
+    )
+    if not llm_mod.has_key(cfg):
+        return fail("请先在设置页配置模型 API Key", 400)
+    try:
+        result = llm_mod.make_client(cfg).chat_json(
+            prompts.build_parse_prompt(sentence), temperature=0.2, max_tokens=900)
+    except (llm_mod.LLMError, ValueError) as exc:
+        return fail(str(exc) or "句子分析失败", 502)
+    main = result.get("main") if isinstance(result, dict) else None
+    if not isinstance(main, dict) or not isinstance(result.get("clauses", []), list):
+        return fail("模型返回的句子结构无法识别，请重试", 502)
+    return ok(analysis={
+        "main": {key: str(main.get(key) or "") for key in ("subject", "verb", "object", "complement")},
+        "adverbials": [str(x) for x in main.get("adverbials", []) if x],
+        "clauses": [clause for clause in result.get("clauses", []) if isinstance(clause, dict)],
+        "notes": str(result.get("notes") or ""),
+    })
+
+
+@app.route("/api/test-llm", methods=["POST"])
+@ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
+def api_test_llm():
+    data = body()
+    cfg = model_config(
+        provider=data.get("provider") or None,
+        api_key=(data.get("api_key") or "").strip() or None,
+        model=data.get("model") or None,
+        base_url=data.get("base_url") or None,
+    )
+    if not llm_mod.has_key(cfg):
+        return fail("请先填写 API Key", 400)
+    good, message = llm_mod.probe(cfg)
+    return ok(ok=good, message=message, model=cfg.describe()) if good else fail(message, 502)
+
+
+# ---------------------------------------------------------------------------
+# 生成（第 2 周功能，先接上便于联调）
+# ---------------------------------------------------------------------------
+@app.route("/api/generate", methods=["POST"])
+@ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
+def api_generate():
+    data = body()
+    settings = db.get_settings()
+    reg = freq.load_registry()
+
+    api_key = (data.get("api_key") or "").strip()
+    cfg = model_config(
+        provider=data.get("provider") or settings.get("llm_provider") or None,
+        api_key=api_key or None,
+        model=data.get("model") or settings.get("llm_model") or None,
+        base_url=data.get("base_url") or settings.get("llm_base_url") or None,
+    )
+    if not llm_mod.has_key(cfg):
+        return fail("还没有配置模型 API Key，请到设置页填写", 400)
+
+    raw_targets = data.get("targets") or []
+    if not isinstance(raw_targets, list) or any(not isinstance(w, str) for w in raw_targets):
+        return fail("目标词应为单词列表")
+    targets = list(dict.fromkeys(lemma_mod.normalize(t) for t in raw_targets if t.strip()))
+    if len(targets) > 8 or any(not re.fullmatch(r"[a-z]+(?:['-][a-z]+)*", w) for w in targets):
+        return fail("请填写 1—8 个英文单词，短语暂不作为生成目标")
+    raw_senses = data.get("senses") or {}
+    if not isinstance(raw_senses, dict):
+        return fail("目标含义格式无效")
+    try:
+        count = max(1, min(8, int(data.get("n") or settings.get("target_count") or 6)))
+        length = max(250, min(1000, int(data.get("length") or 400)))
+        max_attempts = max(1, min(3, int(data.get("max_attempts") or 3)))
+    except (TypeError, ValueError):
+        return fail("目标词数或文章长度格式无效")
+    if not targets:
+        selected = data.get("lists") or db.selected_lists()
+        targets = db.review_candidates(count)
+        if len(targets) < count:
+            exclude = targets
+            if reg.ranks or reg.lists:
+                targets.extend(reg.sample(count - len(targets), list_keys=selected, exclude=exclude))
+    if not targets:
+        selected = data.get("lists") or db.selected_lists()
+        if reg.ranks or reg.lists:
+            targets = reg.sample(count, list_keys=selected)
+        else:
+            return fail("还没有词表数据，请先运行 scripts/build_wordlists.py", 400)
+    if not targets:
+        return fail("抽不到目标词，请检查词表设置")
+
+    req = generator.GenerationRequest(
+        targets=targets,
+        difficulty=data.get("difficulty") or settings.get("difficulty") or "B1",
+        topic=(data.get("topic") or "a small everyday incident").strip(),
+        length=length,
+        max_attempts=max_attempts,
+        senses={lemma_mod.normalize(k): str(v).strip()[:200]
+                for k, v in raw_senses.items() if isinstance(k, str) and str(v).strip()},
+    )
+    try:
+        result = generator.generate(req, llm_mod.make_client(cfg))
+    except control.LimitError as exc:
+        return fail(str(exc),exc.status)
+    except llm_mod.LLMError as exc:
+        return fail(str(exc), 502)
+    except Exception as exc:                                  # 兜底，别让页面崩
+        return fail(f"生成失败：{exc}", 500)
+
+    if not result.article:
+        return fail(result.error or "生成失败", 502)
+
+    title = _guess_title(result.article)
+    article_id, duplicate = db.create_article(
+        title=title, content=result.article, source="generated",
+        targets=req.targets, meta={**result.to_dict(), "target_senses": req.senses})
+    return ok(
+        id=article_id,
+        duplicate=duplicate,
+        title=title,
+        check=result.check.to_dict() if result.check else None,
+        ok_quality=result.ok,
+        attempts=result.attempts,
+        elapsed=round(result.elapsed, 1),
+        error=result.error,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 导出 / 导入
+# ---------------------------------------------------------------------------
+@app.route("/api/export")
+def api_export():
+    data = db.export_all()
+    filename = "yingfeng-backup-" + data["exported_at"].replace(":", "").replace("-", "")[:13] + ".json"
+    return Response(
+        json.dumps(data, ensure_ascii=False, indent=1),
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.route("/api/import", methods=["POST"])
+def api_import():
+    data = body()
+    payload = data.get("data")
+    if payload is None:
+        return fail("没有收到数据")
+    try:
+        stats_in = db.import_all(payload, merge=bool(data.get("merge", True)))
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    except Exception as exc:
+        return fail(f"导入失败：{exc}", 500)
+    return ok(imported=stats_in, stats=db.stats())
+
+
+# ---------------------------------------------------------------------------
+# 启动
+# ---------------------------------------------------------------------------
+def open_browser(port: int) -> None:
+    webbrowser.open(f"http://127.0.0.1:{port}")
+
+
+def port_in_use(port: int) -> bool:
+    """端口上已经有东西在监听。
+
+    Werkzeug 在 Windows 上默认允许两个进程同时绑同一端口（SO_REUSEADDR），
+    结果就是浏览器一会儿连到旧进程、一会儿连到新进程，表现成"刚登录又过期"。
+    所以启动前先探一次，宁可报错也不许第二份跑起来。
+    """
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "5175"))
+    debug = os.environ.get("YINGFENG_DEBUG", "1") == "1"
+    print("=" * 64)
+    print("迎风三号 · 语境单词记忆")
+    print(f"  版本：  {APP_BUILD}")
+    print(f"  数据库：{db.DB_PATH}")
+    print(f"  账号：  {'已启用（需要登录）' if AUTH_ENABLED else '未启用（单用户本地模式）'}")
+    if AUTH_ENABLED:
+        print(f"  邀请码：{invite_code()}")
+    reg = freq.load_registry()
+    print(f"  词频表：{len(reg.ranks)} 词；考试词表：{', '.join(reg.lists) or '（无）'}")
+    print(f"  地址：  http://127.0.0.1:{port}")
+    print("=" * 64)
+    if port_in_use(port):
+        print(f"端口 {port} 上已经有一个迎风三号在运行了。")
+        print(f"直接打开 http://127.0.0.1:{port} 即可；要另起一份请换端口：")
+        print(f"    set PORT=5176 && python app.py")
+        sys.exit(1)
+    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        threading.Timer(1.2, open_browser, args=(port,)).start()
+    app.run(debug=debug, host="127.0.0.1", port=port, threaded=True)
+
+
+if __name__ == "__main__":
+    main()

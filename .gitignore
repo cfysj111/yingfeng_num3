@@ -1,0 +1,27 @@
+# 本地数据与密钥，不要提交
+yingfeng.db
+yingfeng.db-wal
+yingfeng.db-shm
+yingfeng.db.accounts
+yingfeng.db.user-*
+.session-secret
+keys.json
+backups/
+.deps/
+.env
+*.accounts*
+*.user-*
+logs/
+ops-backups/
+
+# Python
+__pycache__/
+*.pyc
+
+# 词表原始缓存与实验产物
+data/_cache/
+experiments/
+
+# 本地测试临时产物与工具
+.tmp-tests/
+.tools/
