@@ -14,7 +14,8 @@
    LLM Key；关闭调试模式；
 3. 不走 ``serve.py`` 的 ``validate()``，不要求 DATABASE_URL / 备份密钥 /
    HTTPS / 自定义邀请码；
-4. 数据只用项目自带的 SQLite 文件 ``yingfeng.db``，不连任何外部数据库。
+4. 数据只用云端沙箱内已有的 SQLite 文件 ``yingfeng.db``，不连任何外部数据库。
+   发布包禁止携带本机 ``yingfeng.db``，否则会覆盖云端学习记录。
 
 启动::
 
@@ -23,8 +24,11 @@
 发布时以本目录（``program/``）作为发布目录即可，工具会自动安装
 ``requirements.txt`` 并运行 ``python cloud_app.py``。
 
-注意：云端是独立实例，和本机的 ``yingfeng.db`` 不会互相同步；首次上线时
-项目里的 ``yingfeng.db`` 会作为初始数据一起带上去，之后两边各写各的。
+注意：云端是独立实例，和本机的 ``yingfeng.db`` 不会互相同步。每次重新发布前，
+必须先把本机 ``yingfeng.db``（及 ``-wal`` / ``-shm``）移出发布目录，发布完成后
+立即移回；否则本机数据会随发布包覆盖云端。若云端文件意外缺失，本入口默认
+拒绝启动，防止悄悄创建空库；只有明确要初始化空实例时才设置
+``YINGFENG_ALLOW_EMPTY_DB=1``。
 """
 from __future__ import annotations
 
@@ -45,6 +49,16 @@ os.environ["YINGFENG_HTTPS"] = "0"          # 沙箱内是 HTTP，HTTPS 由平�
 bundled = BASE_DIR / ".deps"
 if bundled.is_dir() and sys.platform.startswith("win"):
     sys.path.insert(0, str(bundled))
+
+# 在导入 app（它会 init_db）之前检查，避免云端缺库时静默创建空数据库。
+_db_path = Path(os.environ.get(
+    "YINGFENG_DB", str(BASE_DIR / "yingfeng.db")
+))
+if not _db_path.is_file() and os.environ.get("YINGFENG_ALLOW_EMPTY_DB") != "1":
+    raise RuntimeError(
+        f"云端数据库不存在：{_db_path}。"
+        "请恢复云端数据文件；仅在明确初始化空实例时设置 YINGFENG_ALLOW_EMPTY_DB=1。"
+    )
 
 from app import app  # noqa: E402  (必须在环境变量设置之后导入)
 
