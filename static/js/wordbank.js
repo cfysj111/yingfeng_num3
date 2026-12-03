@@ -1,5 +1,6 @@
 /* =========================================================================
-   单词库：范围多选、搜索、已掌握 / 未掌握 / 全部单词、标记进生词队列
+   单词库：范围多选、搜索、已掌握 / 未掌握 / 全部单词；
+   每张卡片提供「掌握 / 未掌握 / 标记」三个操作
    ========================================================================= */
 (function () {
   "use strict";
@@ -130,6 +131,26 @@
       : (state.total ? "共 " + state.total + " 个词" : "");
   }
 
+  /* 卡片上的三个操作。「已掌握」是一个集合，「生词队列」是另一套标注；
+     UI 上把两者合成互斥的三类，让按钮像看板一样能看出当前归属：
+     已掌握 → 掌握；在队列且未掌握 → 标记；其余 → 未掌握。 */
+  const ACTIONS = [
+    { key: "master", label: "掌握", hint: "记为已掌握，并移出生词队列" },
+    { key: "unmaster", label: "未掌握", hint: "取消已掌握（不影响生词队列）" },
+    { key: "mark", label: "标记", hint: "加入生词队列，并取消已掌握" }
+  ];
+  const TOASTS = {
+    master: "已移到「已掌握」",
+    unmaster: "已移到「未掌握」",
+    mark: "已加入生词队列"
+  };
+
+  function belongsToView(w, view) {
+    if (view === "mastered") return !!w.mastered;
+    if (view === "unmastered") return !!w.in_range && !w.mastered;
+    return !!w.in_range;                       // 全部单词只显示范围内词
+  }
+
   function card(w) {
     const node = YF.el("div", { class: "word-card wb-card" });
     const head = YF.el("div", { class: "head" }, [
@@ -143,7 +164,8 @@
     if (w.zh) node.appendChild(YF.el("div", { class: "zh", text: w.zh }));
     if (w.mastered) {
       const from = w.source === "article" ? "读完文章"
-        : (w.source === "queue" ? "队列已掌握" : "手动");
+        : (w.source === "queue" ? "队列已掌握"
+          : (w.source === "wordbank" ? "单词库" : "手动"));
       node.appendChild(YF.el("div", {
         class: "meta",
         text: "来源：" + from + (w.mastered_at ? " · " + YF.fmtDate(w.mastered_at) : "")
@@ -151,22 +173,57 @@
     }
 
     const foot = YF.el("div", { class: "foot" });
-    foot.appendChild(YF.el("span", { text: w.queued ? "已在生词队列" : "" }));
-    const btn = YF.el("button", { class: "good", text: "标记" });
-    btn.addEventListener("click", function () { mark(w, btn); });
-    foot.appendChild(btn);
+    foot.appendChild(YF.el("span", {
+      class: "wb-note", text: w.queued ? "已在生词队列" : ""
+    }));
+    const actions = YF.el("div", { class: "wb-actions" });
+    const current = w.mastered ? "master" : (w.queued ? "mark" : "unmaster");
+    ACTIONS.forEach(function (a) {
+      const btn = YF.el("button", {
+        type: "button",
+        class: (a.key === "master" ? "good " : "") + (a.key === current ? "on" : ""),
+        text: a.label,
+        title: a.hint
+      });
+      btn.addEventListener("click", function () { act(w, a.key, actions); });
+      actions.appendChild(btn);
+    });
+    foot.appendChild(actions);
     node.appendChild(foot);
     return node;
   }
 
-  async function mark(w, button) {
-    button.disabled = true;
+  async function act(w, action, actionsBox) {
+    const buttons = Array.prototype.slice.call(actionsBox.children);
+    buttons.forEach(function (b) { b.disabled = true; });
     try {
-      await YF.api("/api/wordbank/mark", { method: "POST", body: { lemma: w.lemma } });
-      YF.toast(w.mastered ? "已从已掌握移出，加入生词队列" : "已加入生词队列");
-      await load(true);
+      const data = await YF.api("/api/wordbank/action", {
+        method: "POST", body: { lemma: w.lemma, action: action }
+      });
+      const wasMastered = !!w.mastered;
+      w.mastered = !!data.mastered;
+      w.queued = !!data.queued;
+      w.source = data.source || "";
+      w.mastered_at = data.mastered_at || "";
+
+      // counts 是三个池的整体大小，与搜索无关，可以本地增量更新。
+      if (wasMastered !== w.mastered) {
+        const delta = w.mastered ? 1 : -1;
+        state.counts.mastered = Math.max(0, (state.counts.mastered || 0) + delta);
+        if (w.in_range) {
+          state.counts.unmastered = Math.max(0, (state.counts.unmastered || 0) - delta);
+        }
+      }
+      // 不再属于当前分类的词从列表移除；其余就地重画，保留滚动位置。
+      if (!belongsToView(w, state.view)) {
+        state.items = state.items.filter(function (x) { return x.lemma !== w.lemma; });
+        state.total = Math.max(0, state.total - 1);
+      }
+      renderTabs();
+      renderGrid();
+      YF.toast(TOASTS[action]);
     } catch (err) {
-      button.disabled = false;
+      buttons.forEach(function (b) { b.disabled = false; });
       YF.toast(err.message, true);
     }
   }

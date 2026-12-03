@@ -177,6 +177,7 @@ program/
 | GET | `/api/wordbank` | 单词库三视图（范围 / 搜索 / 分页） |
 | POST | `/api/wordbank/master` | 队列里点「已掌握」：写入已掌握并移出队列 |
 | POST | `/api/wordbank/mark` | 单词库里点「标记」：进队列并从已掌握移除 |
+| POST | `/api/wordbank/action` | 单词库卡片三操作：`master` 掌握 / `unmaster` 未掌握 / `mark` 标记 |
 | GET | `/api/favorites` | 收藏 |
 | GET | `/api/lookup?word=` | 查词（带缓存） |
 | GET | `/api/senses?words=a,b` | 批量取词表里的所有可能含义（生成弹窗选义项用） |

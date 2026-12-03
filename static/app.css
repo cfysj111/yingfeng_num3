@@ -722,11 +722,28 @@ button, input, select, textarea {
 .wb-card .head { flex-wrap: wrap; align-items: center; }
 .wb-card .head .chip { flex: none; }
 .wb-card .meta { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
-.wb-card .foot { justify-content: space-between; }
-.word-card .foot button.good,
-.wb-card .foot button.good { color: var(--accent); font-weight: 600; }
-.word-card .foot button.good:hover,
-.wb-card .foot button.good:hover { color: var(--accent); }
+.wb-card .foot { justify-content: space-between; gap: 8px; }
+.wb-card .foot .wb-note { font-size: 11.5px; color: var(--muted); }
+.wb-card .foot .wb-actions { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.wb-card .foot .wb-actions button {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wb-card .foot .wb-actions button:hover {
+  color: var(--accent); text-decoration: none; border-color: var(--line-strong);
+}
+.wb-card .foot .wb-actions button.on {
+  background: var(--accent-soft); color: var(--accent);
+  border-color: var(--accent-soft); font-weight: 600;
+}
+.wb-card .foot .wb-actions button.good { color: var(--accent); font-weight: 600; }
+.wb-card .foot .wb-actions button:disabled { opacity: .45; cursor: default; }
 .wb-more { display: flex; justify-content: center; margin-top: 18px; }
 
 /* ---------------------------------------------------------------- 窄屏 */
@@ -753,4 +770,7 @@ button, input, select, textarea {
   .sel-bar { max-width: 92vw; flex-wrap: wrap; }
   .sel-bar button { padding: 10px 12px; font-size: 14px; }
   .wb-tools input[type="search"] { flex-basis: 100%; max-width: none; }
+  /* 手机上三个操作按钮要够大、放得下，放不下时整行换行 */
+  .wb-card .foot { flex-wrap: wrap; gap: 6px; }
+  .wb-card .foot .wb-actions button { padding: 7px 10px; font-size: 12.5px; }
 }

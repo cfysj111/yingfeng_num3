@@ -20,6 +20,7 @@
     GET  /api/wordbank          单词库（三视图 / 搜索 / 分页）
     POST /api/wordbank/master   队列里点「已掌握」
     POST /api/wordbank/mark     单词库里点「标记」
+    POST /api/wordbank/action   单词库卡片：掌握 / 未掌握 / 标记
     GET  /api/favorites         收藏列表
     POST /api/favorites/remove  删除收藏
     GET  /api/lookup            查词
@@ -60,7 +61,7 @@ SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
 
 # 改代码后记得改这个标记：页面和启动横幅都会显示它，
 # 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
-APP_BUILD = "v2.1-dev1 · 2026-12-03"
+APP_BUILD = "v2.1-dev2 · 2026-12-03"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -912,6 +913,47 @@ def api_wordbank_mark():
         db.log_event(lemma, "unknown", source="wordbank")
         current = state_after("unknown", lemma)
     return ok(marked=True, mastered=False, queued=True, state=current)
+
+
+@app.route("/api/wordbank/action", methods=["POST"])
+def api_wordbank_action():
+    """单词库卡片上的三个操作。
+
+    master    记为已掌握，并把该词移出生词队列（两者互斥）
+    unmaster  只从已掌握移除，保留生词队列里的既有记录
+    mark      加入生词队列，同时从已掌握移除
+    """
+    payload = body()
+    lemma = lemma_mod.normalize(payload.get("lemma") or "")
+    action = (payload.get("action") or "").strip()
+    if not lemma:
+        return fail("缺少单词")
+    if action not in ("master", "unmaster", "mark"):
+        return fail("未知操作")
+
+    if action == "master":
+        db.add_mastered([lemma], source="wordbank")
+        db.remove_word_annotations(lemma)
+        db.log_event(lemma, "remove_from_queue", source="wordbank")
+        db.replay_word_state(lemma)
+    elif action == "unmaster":
+        db.remove_mastered([lemma])
+    else:
+        db.remove_mastered([lemma])
+        current = db.get_state(lemma)
+        if not current or current.get("status") in (None, "", "unseen"):
+            db.log_event(lemma, "unknown", source="wordbank")
+            state_after("unknown", lemma)
+
+    is_mastered = lemma in db.mastered_set()
+    source, stamped = "", ""
+    if is_mastered:
+        detail = next((r for r in db.list_mastered() if r["lemma"] == lemma), None)
+        if detail:
+            source, stamped = detail["source"], detail["created_at"]
+    return ok(action=action, mastered=is_mastered,
+              queued=lemma in db.queue_lemmas(),
+              source=source, mastered_at=stamped)
 
 
 # ---------------------------------------------------------------------------
