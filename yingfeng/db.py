@@ -119,6 +119,16 @@ CREATE TABLE IF NOT EXISTS favorites (
     UNIQUE(lemma, sentence)
 );
 
+-- 单词库：已掌握词的唯一事实来源。
+-- source 记录来源：article（读完文章未标记）/ queue（队列点「已掌握」）。
+-- 允许收录不在所选词表范围内的词（硬掌握的外来词）。
+CREATE TABLE IF NOT EXISTS mastered_words (
+    lemma       TEXT PRIMARY KEY,
+    source      TEXT NOT NULL DEFAULT 'manual',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dict_cache (
     word       TEXT PRIMARY KEY,
     payload    TEXT NOT NULL,
@@ -142,7 +152,7 @@ CREATE TABLE IF NOT EXISTS meta (
 # ---------------------------------------------------------------------------
 CURRENT_USER = ContextVar("yingfeng_user", default=1)
 OWNED_TABLES = ("articles", "article_revisions", "annotations", "mark_events",
-                "word_state", "favorites", "settings")
+                "word_state", "favorites", "mastered_words", "settings")
 
 
 def current_user_id() -> int:
@@ -816,7 +826,83 @@ def get_article_revision(article_id: int, revision_no: int) -> Optional[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 收藏（表达库）
+# 单词库：已掌握词
+# ---------------------------------------------------------------------------
+def _norm_words(lemmas: Iterable[str]) -> set[str]:
+    from . import lemma as lemma_mod
+    return {w for w in (lemma_mod.normalize(x) for x in lemmas) if w}
+
+
+def add_mastered(lemmas: Iterable[str], source: str = "manual") -> int:
+    """把一批词记为已掌握。重复写入只更新来源与时间，不产生重复行。"""
+    words = _norm_words(lemmas)
+    if not words:
+        return 0
+    stamp = now_iso()
+    conn = get_conn()
+    try:
+        for word in sorted(words):
+            conn.execute(
+                "INSERT INTO mastered_words (lemma, source, created_at, updated_at) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(lemma) DO UPDATE SET source=excluded.source, "
+                "updated_at=excluded.updated_at",
+                (word, source, stamp, stamp),
+            )
+        conn.commit()
+        return len(words)
+    finally:
+        conn.close()
+
+
+def remove_mastered(lemmas: Iterable[str]) -> int:
+    """把一批词从已掌握里撤掉（重新标记为生词时用）。"""
+    words = _norm_words(lemmas)
+    if not words:
+        return 0
+    conn = get_conn()
+    try:
+        removed = 0
+        for word in words:
+            removed += int(conn.execute(
+                "DELETE FROM mastered_words WHERE lemma=?", (word,)).rowcount or 0)
+        conn.commit()
+        return removed
+    finally:
+        conn.close()
+
+
+def list_mastered() -> list[dict]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT lemma, source, created_at, updated_at FROM mastered_words "
+            "ORDER BY created_at DESC, lemma").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def mastered_set() -> set[str]:
+    conn = get_conn()
+    try:
+        return {row["lemma"] for row in conn.execute("SELECT lemma FROM mastered_words")}
+    finally:
+        conn.close()
+
+
+def queue_lemmas() -> set[str]:
+    """当前还在生词队列里的词，供单词库标注状态。"""
+    conn = get_conn()
+    try:
+        return {row["lemma"] for row in conn.execute(
+            "SELECT lemma FROM word_state WHERE status != 'unseen'")}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 收藏
 # ---------------------------------------------------------------------------
 def add_favorite(lemma: str, surface: str, sentence: str,
                  article_id: Optional[int], article_title: str) -> None:
@@ -946,7 +1032,7 @@ def selected_lists() -> list[str]:
 # 导出 / 导入
 # ---------------------------------------------------------------------------
 EXPORT_TABLES = ("articles", "article_revisions", "annotations", "mark_events", "word_state",
-                 "favorites", "settings")
+                 "favorites", "mastered_words", "settings")
 
 
 def export_all() -> dict:
@@ -985,8 +1071,8 @@ def import_all(data: dict, merge: bool = True) -> dict:
                 if not isinstance(row, dict) or not set(row).issubset(allowed):
                     raise ValueError(f"备份中的 {table} 字段无效")
         if not merge:
-            for table in ("settings", "favorites", "mark_events", "annotations",
-                          "article_revisions", "articles", "word_state"):
+            for table in ("settings", "favorites", "mastered_words", "mark_events",
+                          "annotations", "article_revisions", "articles", "word_state"):
                 conn.execute(f"DELETE FROM {table}")
         article_map: dict[int, int] = {}
         for row in tables.get("articles", []):
@@ -1015,7 +1101,8 @@ def import_all(data: dict, merge: bool = True) -> dict:
             article_map[old_id] = int(cur.lastrowid if merge else row["id"])
             counts["articles"] = counts.get("articles", 0) + 1
 
-        for table in ("article_revisions", "annotations", "mark_events", "favorites", "word_state", "settings"):
+        for table in ("article_revisions", "annotations", "mark_events", "favorites",
+                      "mastered_words", "word_state", "settings"):
             inserted = 0
             for source_row in tables.get(table, []):
                 if not isinstance(source_row, dict):
@@ -1081,7 +1168,8 @@ def stats() -> dict:
     conn = get_conn()
     try:
         out = {}
-        for table in ("articles", "annotations", "mark_events", "word_state", "favorites"):
+        for table in ("articles", "annotations", "mark_events", "word_state",
+                      "favorites", "mastered_words"):
             row = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
             out[table] = int(row["n"]) if row else 0
         row = conn.execute(

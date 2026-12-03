@@ -293,7 +293,7 @@
     const isFav = single && state.favs.has(lemma);
 
     if (single) {
-      selBar.appendChild(btn("查词", function () { doLookup(spans[0]); }));
+      selBar.appendChild(btn("查词", function () { doLookup([spans[0]]); }));
       selBar.appendChild(btn(isMarked ? "取消标记" : "标记生词", function () {
         annotate(spans[0], isMarked ? "unmark" : "unknown");
       }));
@@ -358,7 +358,7 @@
         state.marked.delete(lemma);
         YF.toast(res.state && res.state.status === "known" ? "已标为软掌握" : "已撤销本次标注");
       }
-      else if (action === "favorite") { state.favs.add(lemma); YF.toast("已收藏到表达库"); }
+      else if (action === "favorite") { state.favs.add(lemma); YF.toast("已收藏"); }
       else if (action === "unfavorite") { state.favs.delete(lemma); YF.toast("已取消收藏"); }
 
       applyClasses();
@@ -377,7 +377,11 @@
   async function doLookup(spans) {
     hideBar();
     window.getSelection().removeAllRanges();
-    if (!spans || !spans.length) return;
+    // 兼容传入单个 span 的调用（历史上「查词」按钮曾传 spans[0]），
+    // 统一成数组再走下面逻辑，避免 !spans.length 让请求被静默跳过。
+    if (!spans) return;
+    if (!Array.isArray(spans)) spans = [spans];
+    if (!spans.length) return;
 
     const span = spans[0];
     const word = span.textContent;

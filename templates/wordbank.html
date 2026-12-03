@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}单词库 · 迎风三号{% endblock %}
+
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>单词库</h1>
+    <p>已掌握、未掌握、全部单词。读完文章时，范围内未被标记的词自动记为已掌握。</p>
+  </div>
+  <div class="muted" id="wbSummary"></div>
+</div>
+
+<div class="section" style="margin-bottom:18px">
+  <h2>范围</h2>
+  <p class="desc">「全部单词」按所选词表显示，可多选；这里和设置页的抽词范围共用同一个设置。</p>
+  <div class="check-list" id="wbScope"></div>
+  <div class="hint muted" id="wbScopeHint" style="margin-top:10px;font-size:12px"></div>
+</div>
+
+<div class="wb-tools">
+  <input type="search" id="wbSearch" placeholder="搜索当前分类里的单词，也可搜中文释义" autocomplete="off">
+  <span class="muted" id="wbSearchHint"></span>
+</div>
+
+<div class="tabs" id="wbTabs"></div>
+<div class="word-grid" id="wbGrid"></div>
+<div class="wb-more"><button class="btn" id="wbMore" hidden>加载更多</button></div>
+
+<div class="empty" id="wbEmpty" hidden>
+  <strong>这里还没有词</strong>
+  换个分类或清空搜索试试；也可以去阅读里读完一篇文章。
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/wordbank.js') }}"></script>
+{% endblock %}

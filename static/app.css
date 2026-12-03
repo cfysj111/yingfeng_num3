@@ -695,6 +695,40 @@ button, input, select, textarea {
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.bad { background: var(--danger); }
 
+/* ---------------------------------------------------------------- 单词库 */
+.wb-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.wb-tools input[type="search"] {
+  flex: 1 1 260px;
+  max-width: 420px;
+  min-height: 38px;
+  padding: 7px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 13px;
+}
+.wb-tools input[type="search"]:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.wb-tools .muted { font-size: 12px; }
+.wb-card .head { flex-wrap: wrap; align-items: center; }
+.wb-card .head .chip { flex: none; }
+.wb-card .meta { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+.wb-card .foot { justify-content: space-between; }
+.word-card .foot button.good,
+.wb-card .foot button.good { color: var(--accent); font-weight: 600; }
+.word-card .foot button.good:hover,
+.wb-card .foot button.good:hover { color: var(--accent); }
+.wb-more { display: flex; justify-content: center; margin-top: 18px; }
+
 /* ---------------------------------------------------------------- 窄屏 */
 @media (max-width: 900px) {
   .shell { grid-template-columns: 1fr; }
@@ -718,4 +752,5 @@ button, input, select, textarea {
   /* 手机上把工具条按钮放大成可点的触摸目标，放不下时自动换行 */
   .sel-bar { max-width: 92vw; flex-wrap: wrap; }
   .sel-bar button { padding: 10px 12px; font-size: 14px; }
+  .wb-tools input[type="search"] { flex-basis: 100%; max-width: none; }
 }

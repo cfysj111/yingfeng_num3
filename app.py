@@ -5,7 +5,8 @@
 
     GET  /                      阅读器
     GET  /queue                 生词队列
-    GET  /favorites             表达库（收藏）
+    GET  /wordbank              单词库（已掌握 / 未掌握 / 全部单词）
+    GET  /favorites             收藏
     GET  /settings              设置
 
     GET  /api/bootstrap         页面初始化要用的一切
@@ -16,6 +17,9 @@
     POST /api/articles/<id>/finish   标记"读完了"
     POST /api/annotate          标注 / 取消 / 收藏
     GET  /api/queue             生词队列
+    GET  /api/wordbank          单词库（三视图 / 搜索 / 分页）
+    POST /api/wordbank/master   队列里点「已掌握」
+    POST /api/wordbank/mark     单词库里点「标记」
     GET  /api/favorites         收藏列表
     POST /api/favorites/remove  删除收藏
     GET  /api/lookup            查词
@@ -56,7 +60,7 @@ SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
 
 # 改代码后记得改这个标记：页面和启动横幅都会显示它，
 # 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
-APP_BUILD = "v2.0-dev3 · 2026-12-01"
+APP_BUILD = "v2.1-dev1 · 2026-12-03"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -445,6 +449,11 @@ def page_queue():
     return render_template("queue.html", active="queue")
 
 
+@app.route("/wordbank")
+def page_wordbank():
+    return render_template("wordbank.html", active="wordbank")
+
+
 @app.route("/favorites")
 def page_favorites():
     return render_template("favorites.html", active="favorites")
@@ -556,6 +565,28 @@ def api_article(article_id: int):
     return ok(**article_payload(article))
 
 
+def _record_finish_mastery(article_id: int, article: dict) -> None:
+    """读完一篇文章后同步单词库。
+
+    规则：文章里出现、属于所选词表范围、且没有被标记的词记为已掌握；
+    被标记的词若此前在已掌握里则撤回来（"标记为不认识"优先）。
+    不在范围内的词不会因为读文章被写进已掌握，但硬掌握的外来词仍保留。
+    """
+    in_range = set(freq.words_in(db.selected_lists()))
+    if not in_range:
+        return
+    marked = {item["lemma"] for item in db.get_annotations(article_id)}
+    words: set[str] = set()
+    for token in tokenizer.tokenize(article.get("content", "")):
+        if not token.is_word:
+            continue
+        word = lemma_mod.normalize(token.lemma or token.surface)
+        if word:
+            words.add(word)
+    db.add_mastered((words & in_range) - marked, source="article")
+    db.remove_mastered(words & marked)
+
+
 @app.route("/api/articles/<int:article_id>/finish", methods=["POST"])
 def api_finish(article_id: int):
     data = body()
@@ -575,6 +606,8 @@ def api_finish(article_id: int):
                 continue
             db.log_event(word, "exposure", article_id, source="generated", marked=word in marked)
             state_after("exposure", word, marked=word in marked)
+    if not before.get("finished_at"):
+        _record_finish_mastery(article_id, before)
     return ok()
 
 
@@ -680,6 +713,8 @@ def api_annotate():
             return ok(state=db.get_state(lemma), marked=True, favorite=_is_favorite(lemma))
         db.add_annotation(article_id, lemma, surface, char_start, char_end, sentence)
         db.log_event(lemma, "unknown", article_id, surface, char_start, char_end, sentence, source)
+        # 重新标记为生词：此前在「已掌握」里的话要撤回来，避免两个状态打架。
+        db.remove_mastered([lemma])
         state = state_after("unknown", lemma)
         return ok(state=state, marked=True, favorite=_is_favorite(lemma))
 
@@ -794,6 +829,89 @@ def api_favorite_remove():
     removed = db.remove_favorite(lemma, data.get("sentence") or None)
     db.log_event(lemma, "unfavorite")
     return ok(removed=removed)
+
+
+# ---------------------------------------------------------------------------
+# 单词库
+# ---------------------------------------------------------------------------
+@app.route("/api/wordbank")
+def api_wordbank():
+    """三个视图 + 搜索 + 分页。范围是设置里的所选词表，与生成文章共用。"""
+    view = request.args.get("view", "all")
+    if view not in ("all", "mastered", "unmastered"):
+        view = "all"
+    q = (request.args.get("q") or "").strip().lower()
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        size = min(200, max(1, int(request.args.get("size", 60))))
+    except (TypeError, ValueError):
+        return fail("分页参数无效")
+
+    reg = freq.load_registry()
+    lists = reg.list_meta()
+    valid = {item["key"] for item in lists}
+    selected = [k for k in db.selected_lists() if k in valid]
+
+    all_words = set(freq.words_in(selected))
+    mastered = db.mastered_set()
+    queued = db.queue_lemmas()
+    pools = {
+        "all": all_words,
+        "mastered": mastered,
+        "unmastered": all_words - mastered,
+    }
+    counts = {key: len(value) for key, value in pools.items()}
+
+    words = pools[view]
+    if q:
+        if any("\u4e00" <= ch <= "\u9fff" for ch in q):
+            words = {w for w in words if q in freq.define(w).lower()}
+        else:
+            words = {w for w in words if q in w.lower()}
+    ordered = sorted(words)
+    start = (page - 1) * size
+    details = {item["lemma"]: item for item in db.list_mastered()}
+    items = []
+    for word in ordered[start:start + size]:
+        info = details.get(word)
+        items.append({
+            "lemma": word,
+            "zh": freq.define(word),
+            "in_range": word in all_words,
+            "mastered": word in mastered,
+            "queued": word in queued,
+            "source": info["source"] if info else "",
+            "mastered_at": info["created_at"] if info else "",
+        })
+    return ok(view=view, q=q, page=page, size=size, total=len(ordered),
+              counts=counts, lists=lists, selected=selected, items=items)
+
+
+@app.route("/api/wordbank/master", methods=["POST"])
+def api_wordbank_master():
+    """生词队列里点「已掌握」：写进已掌握集合，同时从队列移除。"""
+    lemma = lemma_mod.normalize(body().get("lemma") or "")
+    if not lemma:
+        return fail("缺少单词")
+    db.add_mastered([lemma], source="queue")
+    db.remove_word_annotations(lemma)
+    db.log_event(lemma, "remove_from_queue", source="queue")
+    db.replay_word_state(lemma)
+    return ok(mastered=True, queued=False)
+
+
+@app.route("/api/wordbank/mark", methods=["POST"])
+def api_wordbank_mark():
+    """单词库里点「标记」：进入生词队列；若已掌握则从已掌握中去除。"""
+    lemma = lemma_mod.normalize(body().get("lemma") or "")
+    if not lemma:
+        return fail("缺少单词")
+    db.remove_mastered([lemma])
+    current = db.get_state(lemma)
+    if not current or current.get("status") in (None, "", "unseen"):
+        db.log_event(lemma, "unknown", source="wordbank")
+        current = state_after("unknown", lemma)
+    return ok(marked=True, mastered=False, queued=True, state=current)
 
 
 # ---------------------------------------------------------------------------

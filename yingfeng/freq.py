@@ -282,6 +282,20 @@ class Registry:
         return out
 
 
+def words_in(list_keys: Optional[Iterable[str]] = None) -> list[str]:
+    """所选词表里的全部单词，合并去重后按字母序返回。
+
+    和 candidates() 的区别：这里不做词频 band 过滤——单词库要显示范围内的
+    **所有**词。没选范围时返回全部词表。
+    """
+    reg = load_registry()
+    keys = [k for k in (list_keys or []) if k in reg.lists] or list(reg.lists.keys())
+    pool: set[str] = set()
+    for key in keys:
+        pool.update(reg.lists[key]["entries"].keys())
+    return sorted(pool)
+
+
 def _read_json(path: str) -> Optional[dict]:
     if not os.path.exists(path):
         return None

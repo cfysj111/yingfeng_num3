@@ -91,12 +91,30 @@
     if (w.due_at) {
       foot.appendChild(YF.el("span", { text: "下次复习 " + YF.fmtDate(w.due_at) }));
     }
+    const master = YF.el("button", { class: "good", text: "已掌握" });
+    master.addEventListener("click", function () { masterWord(w, master); });
+    foot.appendChild(master);
     const remove = YF.el("button", { text: "移出队列" });
     remove.addEventListener("click", function () { unmark(w, remove); });
     foot.appendChild(remove);
     node.appendChild(foot);
 
     return node;
+  }
+
+  async function masterWord(w, button) {
+    button.disabled = true;
+    try {
+      await YF.api("/api/wordbank/master", {
+        method: "POST",
+        body: { lemma: w.lemma }
+      });
+      YF.toast("已记为掌握，移出生词队列");
+      await init();
+    } catch (err) {
+      button.disabled = false;
+      YF.toast(err.message, true);
+    }
   }
 
   async function unmark(w, button) {
