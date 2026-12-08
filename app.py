@@ -24,7 +24,7 @@
     GET  /api/favorites         收藏列表
     POST /api/favorites/remove  删除收藏
     GET  /api/lookup            查词
-    POST /api/explain           让模型解释"在句中的意思"
+    POST /api/explain           词在句中的意思 / 整句翻译 / 短语含义（mode）
     POST /api/settings          保存设置
     GET  /api/export            导出全部数据
     POST /api/import            导入数据
@@ -61,7 +61,7 @@ SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
 
 # 改代码后记得改这个标记：页面和启动横幅都会显示它，
 # 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
-APP_BUILD = "v2.1-dev2 · 2026-12-03"
+APP_BUILD = "v2.2-dev1 · 2026-12-07"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -993,11 +993,29 @@ def api_lookup():
 @app.route("/api/explain", methods=["POST"])
 @ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
 def api_explain():
+    """同一个入口三种解释，供阅读面板的「翻译 / 含义 ↔ 结构」切换使用。
+
+    mode=word（默认，查词面板用）沿用词典层；mode=translate 给整句中文翻译；
+    mode=phrase 只解释选中的短语在所在句子里的含义。后两种返回 JSON 结构，
+    前端用 detail 里的字段排版，text 保留一个纯文本兜底。
+    """
     data = body()
+    mode = (data.get("mode") or "word").strip().lower()
     word = (data.get("word") or "").strip()
+    phrase = (data.get("phrase") or "").strip()
     sentence = (data.get("sentence") or "").strip()
-    if not word or not sentence:
-        return fail("缺少单词或句子")
+    if not sentence:
+        return fail("缺少句子")
+    if len(sentence) > 1200:
+        return fail("句子过长，请缩短后再解释")
+    if mode == "word" and not word:
+        return fail("缺少单词")
+    if mode == "phrase" and not phrase:
+        return fail("缺少短语")
+    if mode == "phrase" and len(phrase) > 300:
+        return fail("短语过长，请缩短选区")
+    if mode not in ("word", "translate", "phrase"):
+        return fail("不支持的解释模式")
 
     api_key = (data.get("api_key") or "").strip()
     cfg = model_config(
@@ -1008,10 +1026,39 @@ def api_explain():
     )
     if not llm_mod.has_key(cfg):
         return fail("还没有配置模型 API Key，请到设置页填写", 400)
-    result = dicts.explain_in_context(word, sentence, llm_mod.make_client(cfg))
-    if not result.get("ok"):
-        return fail(result.get("error") or "解释失败", 502)
-    return ok(text=result["text"], cached=result.get("cached", False))
+
+    if mode == "word":
+        result = dicts.explain_in_context(word, sentence, llm_mod.make_client(cfg))
+        if not result.get("ok"):
+            return fail(result.get("error") or "解释失败", 502)
+        return ok(text=result["text"], detail={}, cached=result.get("cached", False))
+
+    try:
+        client = llm_mod.make_client(cfg)
+        if mode == "translate":
+            doc = client.chat_json(prompts.build_translate_prompt(sentence),
+                                  temperature=0.2, max_tokens=700)
+            detail = {
+                "translation": str(doc.get("translation") or "").strip(),
+                "literal": str(doc.get("literal") or "").strip(),
+                "note": str(doc.get("note") or "").strip(),
+            }
+            text = detail["translation"]
+        else:
+            doc = client.chat_json(prompts.build_phrase_prompt(phrase, sentence),
+                                  temperature=0.2, max_tokens=700)
+            detail = {
+                "meaning": str(doc.get("meaning") or "").strip(),
+                "type": str(doc.get("type") or "").strip(),
+                "role": str(doc.get("role") or "").strip(),
+                "note": str(doc.get("note") or "").strip(),
+            }
+            text = detail["meaning"]
+    except (llm_mod.LLMError, ValueError) as exc:
+        return fail(str(exc) or "解释失败", 502)
+    if not text:
+        return fail("模型没有返回可用的解释，请重试", 502)
+    return ok(text=text, detail=detail, cached=False)
 
 
 @app.route("/api/analyze", methods=["POST"])
@@ -1033,17 +1080,37 @@ def api_analyze():
         return fail("请先在设置页配置模型 API Key", 400)
     try:
         result = llm_mod.make_client(cfg).chat_json(
-            prompts.build_parse_prompt(sentence), temperature=0.2, max_tokens=900)
+            prompts.build_parse_prompt(sentence), temperature=0.2, max_tokens=1400)
     except (llm_mod.LLMError, ValueError) as exc:
         return fail(str(exc) or "句子分析失败", 502)
     main = result.get("main") if isinstance(result, dict) else None
     if not isinstance(main, dict) or not isinstance(result.get("clauses", []), list):
         return fail("模型返回的句子结构无法识别，请重试", 502)
+
+    # segments 给前端把整句按成分染色用：只做白名单与长度收敛，
+    # 原文是否真的被完整覆盖由前端兜底（找不到就当作普通文本补回去）。
+    roles = {"subject", "verb", "object", "complement", "adverbial",
+             "clause", "connector", "other"}
+    raw_segments = result.get("segments") or []
+    if not isinstance(raw_segments, list):
+        raw_segments = []
+    segments = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        role = str(seg.get("role") or "other").strip().lower()
+        if not text:
+            continue
+        segments.append({"text": text[:300], "role": role if role in roles else "other"})
+        if len(segments) >= 40:
+            break
     return ok(analysis={
         "main": {key: str(main.get(key) or "") for key in ("subject", "verb", "object", "complement")},
         "adverbials": [str(x) for x in main.get("adverbials", []) if x],
         "clauses": [clause for clause in result.get("clauses", []) if isinstance(clause, dict)],
         "notes": str(result.get("notes") or ""),
+        "segments": segments,
     })
 
 
@@ -1202,7 +1269,7 @@ def port_in_use(port: int) -> bool:
 
 def main() -> None:
     port = int(os.environ.get("PORT", "5175"))
-    debug = os.environ.get("YINGFENG_DEBUG", "1") == "1"
+    debug = os.environ.get("YINGFENG_DEBUG", "0") == "1"
     print("=" * 64)
     print("迎风三号 · 语境单词记忆")
     print(f"  版本：  {APP_BUILD}")
@@ -1219,7 +1286,10 @@ def main() -> None:
         print(f"直接打开 http://127.0.0.1:{port} 即可；要另起一份请换端口：")
         print(f"    set PORT=5176 && python app.py")
         sys.exit(1)
-    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    # 默认关闭调试模式：Werkzeug 的 reloader 会再起一个进程，而上面的
+    # port_in_use 检查会让那个进程误判"端口已被占用"并直接退出。单进程
+    # 模式下也要自动打开浏览器；调试模式下只在 reloader 子进程里弹一次。
+    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         threading.Timer(1.2, open_browser, args=(port,)).start()
     app.run(debug=debug, host="127.0.0.1", port=port, threaded=True)
 

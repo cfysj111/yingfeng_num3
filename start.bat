@@ -13,10 +13,15 @@ cd /d "%~dp0"
 if "%~1"=="" (set "PORT=5175") else (set "PORT=%~1")
 set "URL=http://127.0.0.1:%PORT%/"
 
-rem --- v2.0: account mode is on by default. Override before running to go back:
-rem     set YINGFENG_AUTH_ENABLED=0
-if not defined YINGFENG_AUTH_ENABLED set "YINGFENG_AUTH_ENABLED=1"
+rem --- Local single-user mode by default: open the page, no invite code. -----
+rem     To turn accounts back on, set this before running:
+rem         set YINGFENG_AUTH_ENABLED=1
+if not defined YINGFENG_AUTH_ENABLED set "YINGFENG_AUTH_ENABLED=0"
 if not defined YINGFENG_INVITE_CODE set "YINGFENG_INVITE_CODE=YF-LOCAL-2026"
+
+rem --- Prefer the bundled Python 3.14: it already has flask installed. ------
+rem     Override with:  set YF_PYTHON=C:\Path\To\python.exe
+if not defined YF_PYTHON set "YF_PYTHON=E:\Python3.14.7\pythonanzhaung\python.exe"
 
 echo ============================================================
 echo   Yingfeng #3 - Context Word Memory
@@ -33,17 +38,30 @@ powershell -NoProfile -Command "$c = New-Object Net.Sockets.TcpClient; try { $c.
 if not errorlevel 1 goto already
 
 rem --- 2. Find a Python interpreter. ----------------------------------------
+rem     The Python on PATH has no flask, so use 3.14 first; if it is missing,
+rem     fall back to an absolute path resolved from PATH (so quoting works).
 set "PY="
-where python >nul 2>&1 && set "PY=python"
+if exist "%YF_PYTHON%" set "PY=%YF_PYTHON%"
 if not defined PY (
-  where py >nul 2>&1 && set "PY=py -3"
+  for /f "delims=" %%P in ('where python 2^>nul') do if not defined PY set "PY=%%P"
+)
+if not defined PY (
+  for /f "delims=" %%P in ('where py 2^>nul') do if not defined PY set "PY=%%P"
 )
 if not defined PY goto nopython
 
-rem --- 3. Start the server (this window must stay open). --------------------
+rem --- 3. Expose the bundled .deps and the app folder to Python. ------------
+set "PYTHONPATH=%CD%\.deps;%CD%;%PYTHONPATH%"
+
+rem --- 4. Single-process mode: the debug reloader starts a second process ---
+rem     that trips the port guard in app.py and exits. Force it off here. ----
+set "YINGFENG_DEBUG=0"
+
+rem --- 5. Start the server (this window must stay open). --------------------
 echo Starting server... keep this window open, press Ctrl+C to stop.
+echo   Python: %PY%
 echo.
-%PY% app.py
+"%PY%" app.py
 if errorlevel 1 goto failed
 echo.
 echo Server stopped.
@@ -60,9 +78,9 @@ exit /b 0
 
 :nopython
 echo.
-echo ERROR: Python 3 was not found on PATH.
-echo Install it from https://www.python.org/downloads/ and tick
-echo "Add python.exe to PATH", then run:  pip install -r requirements.txt
+echo ERROR: No usable Python interpreter found.
+echo Expected: %YF_PYTHON%
+echo Or set YF_PYTHON to your Python 3.14 exe, then run start.bat again.
 echo.
 pause
 exit /b 1

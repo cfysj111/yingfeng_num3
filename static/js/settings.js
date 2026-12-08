@@ -29,6 +29,7 @@
   let selected = [];
 
   async function init() {
+    initNav();
     try {
       boot = await YF.api("/api/bootstrap");
     } catch (err) {
@@ -49,6 +50,34 @@
     }
     renderStats();
     bind();
+  }
+
+  /* ---------------------------------------------------------- 侧栏导航
+     点左侧菜单只切换右侧面板，不做页面跳转；用 URL hash 记住当前页，
+     刷新或从别处带 #model 进来时能直接停在那一页。 */
+  function initNav() {
+    const items = Array.prototype.slice.call(document.querySelectorAll(".settings-item"));
+    const panes = Array.prototype.slice.call(document.querySelectorAll(".settings-pane"));
+    if (!items.length || !panes.length) return;
+    const hasPane = function (key) {
+      return items.some(function (it) { return it.dataset.pane === key; });
+    };
+    const activate = function (key, writeHash) {
+      items.forEach(function (it) { it.classList.toggle("on", it.dataset.pane === key); });
+      panes.forEach(function (p) { p.hidden = p.dataset.pane !== key; });
+      if (writeHash) {
+        try { history.replaceState(null, "", "#" + key); } catch (err) { /* 忽略 */ }
+      }
+    };
+    items.forEach(function (it) {
+      it.addEventListener("click", function () { activate(it.dataset.pane, true); });
+    });
+    window.addEventListener("hashchange", function () {
+      const key = (location.hash || "").replace("#", "");
+      if (hasPane(key)) activate(key, false);
+    });
+    const wanted = (location.hash || "").replace("#", "");
+    activate(hasPane(wanted) ? wanted : items[0].dataset.pane, false);
   }
 
   /* ---------------------------------------------------------- 词表 */

@@ -3,12 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#faf8f3">
   <title>登录 · 迎风三号</title>
+  <script>
+    (function () {
+      var mode = "light";
+      try { if (localStorage.getItem("yf.theme") === "dark") mode = "dark"; } catch (e) {}
+      document.documentElement.setAttribute("data-theme", mode);
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", mode === "dark" ? "#15181a" : "#faf8f3");
+    })();
+  </script>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body class="auth-page">
   <main class="auth-panel">
-    <a class="brand" href="/login"><span class="brand-mark">迎</span><span class="brand-text"><strong>迎风三号</strong><small>语境单词记忆</small></span></a>
+    <div class="brand-row">
+      <a class="brand" href="/login"><span class="brand-mark">迎</span><span class="brand-text"><strong>迎风三号</strong><small>语境单词记忆</small></span></a>
+      <button type="button" class="theme-toggle" id="themeToggle" data-theme-toggle
+              aria-label="切换到深色模式" title="切换到深色模式">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20.5 14.3A8.5 8.5 0 0 1 9.7 3.5a8.5 8.5 0 1 0 10.8 10.8Z"/>
+        </svg>
+      </button>
+    </div>
     <div class="auth-tabs" role="tablist">
       <button type="button" class="on" data-auth-tab="login">登录</button>
       <button type="button" data-auth-tab="register">邀请码注册</button>
@@ -24,6 +48,7 @@
       <p id="authError" role="alert"></p>
     </form>
   </main>
+  <script src="{{ url_for('static', filename='js/common.js') }}"></script>
   <script>
     (function () {
       const form = document.getElementById("authForm");

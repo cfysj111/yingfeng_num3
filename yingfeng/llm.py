@@ -339,10 +339,52 @@ class MockClient:
         return self._compose(targets, drop_last=not is_rewrite)
 
     def chat_json(self, messages: list[dict], **kw) -> dict:
+        """按提示词种类分别返回翻译 / 短语 / 结构分析的假数据。
+
+        这样不开真实模型也能把阅读面板的三个视图都走通一遍。
+        """
         self.calls += 1
-        return {"main": {"subject": "She", "verb": "talked", "object": "about it",
-                         "complement": "", "adverbials": []},
-                "clauses": [], "notes": "（mock 输出）"}
+        text = "\n\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+        if "Translate this English sentence" in text:
+            sentence = self._prompt_sentence(
+                text, "Translate this English sentence into natural, accurate Chinese:")
+            return {"translation": "（mock 译文）" + (sentence or "这句话。"),
+                    "literal": "", "note": "（mock 输出，未调用真实模型）"}
+        if "Selected phrase:" in text:
+            phrase = ""
+            for line in text.splitlines():
+                if line.strip().startswith("Selected phrase:"):
+                    phrase = line.strip()[len("Selected phrase:"):].strip()
+                    break
+            return {"meaning": "（mock）这个短语在这里表示「" + (phrase or "…") + "」。",
+                    "type": "固定搭配", "role": "状语",
+                    "note": "（mock 输出，未调用真实模型）"}
+        sentence = self._prompt_sentence(text, "Analyse the syntax of this English sentence:")
+        words = (sentence or "She talked about it").split(" ")
+        cut = max(1, len(words) // 3)
+        pieces = [" ".join(words[:cut]), " ".join(words[cut:cut * 2]),
+                  " ".join(words[cut * 2:])]
+        roles = ["subject", "verb", "object"]
+        segments = [{"text": p, "role": roles[i]} for i, p in enumerate(pieces) if p.strip()]
+        return {
+            "segments": segments,
+            "main": {"subject": segments[0]["text"] if segments else "She",
+                     "verb": segments[1]["text"] if len(segments) > 1 else "talked",
+                     "object": segments[2]["text"] if len(segments) > 2 else "about it",
+                     "complement": "", "adverbials": []},
+            "clauses": [], "notes": "（mock 输出，未调用真实模型）",
+        }
+
+    @staticmethod
+    def _prompt_sentence(text: str, marker: str) -> str:
+        at = text.find(marker)
+        if at < 0:
+            return ""
+        tail = text[at + len(marker):]
+        stop = tail.find("Return JSON")
+        if stop >= 0:
+            tail = tail[:stop]
+        return " ".join(tail.split()).strip()
 
     # -- 内部 -----------------------------------------------------------
     @staticmethod

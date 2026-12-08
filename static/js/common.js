@@ -216,6 +216,67 @@ window.YF = (function () {
     return '<span class="chip ' + cls + '">' + statusLabel(status) + "</span>";
   }
 
+  /* ---------------------------------------------------------- 主题
+     外观偏好是全局的（不按账号隔离）：<head> 里的引导脚本在知道账号之前
+     就要把配色定下来，否则刷新会闪一下白屏。
+     - 顶部按钮 [data-theme-toggle]：点一下在浅色 / 深色之间切换；
+     - 设置页 [data-theme-value]：直接选某一种，当前项高亮。
+     太阳 / 月亮图标由 CSS 按 html[data-theme] 显示，这里只管状态与同步。 */
+  const THEME_KEY = "yf.theme";
+
+  function themeGet() {
+    try {
+      return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    } catch (err) {
+      return "light";
+    }
+  }
+
+  function themeApply(mode) {
+    const value = mode === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", value);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", value === "dark" ? "#15181a" : "#faf8f3");
+    const toggleLabel = value === "dark" ? "切换到浅色模式" : "切换到深色模式";
+    document.querySelectorAll("[data-theme-toggle]").forEach(function (node) {
+      node.setAttribute("aria-label", toggleLabel);
+      node.setAttribute("title", toggleLabel);
+    });
+    document.querySelectorAll("[data-theme-value]").forEach(function (node) {
+      const on = node.getAttribute("data-theme-value") === value;
+      node.classList.toggle("on", on);
+      node.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function themeSet(mode) {
+    const value = mode === "dark" ? "dark" : "light";
+    try { localStorage.setItem(THEME_KEY, value); } catch (err) { /* 隐私模式下忽略 */ }
+    themeApply(value);
+  }
+
+  function themeToggle() {
+    themeSet(themeGet() === "dark" ? "light" : "dark");
+  }
+
+  function initTheme() {
+    themeApply(themeGet());
+    document.querySelectorAll("[data-theme-toggle]").forEach(function (node) {
+      node.addEventListener("click", themeToggle);
+    });
+    document.querySelectorAll("[data-theme-value]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        themeSet(node.getAttribute("data-theme-value"));
+      });
+    });
+    // 另一个标签页改了配色，这里跟着变。
+    window.addEventListener("storage", function (e) {
+      if (e.key === THEME_KEY) themeApply(themeGet());
+    });
+  }
+
+  initTheme();
+
   return {
     api: api,
     toast: toast,
@@ -228,6 +289,9 @@ window.YF = (function () {
     llmConfig: llmConfig,
     saveLlmConfig: saveLlmConfig,
     hasKey: hasKey,
+    themeGet: themeGet,
+    themeSet: themeSet,
+    themeToggle: themeToggle,
     statusLabel: statusLabel,
     statusChip: statusChip
   };

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-PROMPT_VERSION = "v1.2"
+PROMPT_VERSION = "v1.3"
 
 #: 生成主模板。约束写得越具体，模型越不容易写成"词汇拼盘"。
 SYSTEM_GENERATION = """You are a careful English editor who writes graded reading passages \
@@ -122,22 +122,93 @@ Target word: {word}{ctx}
     ]
 
 
-SYSTEM_PARSE = """You are an English syntax teacher for Chinese learners. \
+SYSTEM_TRANSLATE = """You are a careful English-Chinese translator for Chinese learners. \
 You always answer with a JSON object and nothing else."""
 
 
+def build_translate_prompt(sentence: str) -> list[dict]:
+    """整句翻译：一句自然中文，必要时补一句直译和理解提示。"""
+    user = f"""Translate this English sentence into natural, accurate Chinese:
+
+{sentence}
+
+Return JSON exactly in this shape:
+{{
+  "translation": "一句自然通顺的中文译文",
+  "literal": "尽量贴近原文语序的直译（长难句才需要，否则留空字符串）",
+  "note": "一句话点出影响理解的关键词、从句或语序难点（没有就留空字符串）"
+}}
+
+Rules: translate the WHOLE sentence, do not omit clauses; keep names and numbers accurate; \
+all fields are Chinese and concise; no markdown, no text outside JSON.
+"""
+    return [
+        {"role": "system", "content": SYSTEM_TRANSLATE},
+        {"role": "user", "content": user},
+    ]
+
+
+SYSTEM_PHRASE = """You are a bilingual dictionary editor specialising in English phrases \
+and idioms for Chinese learners. You always answer with a JSON object and nothing else."""
+
+
+def build_phrase_prompt(phrase: str, sentence: str) -> list[dict]:
+    """短语（多词但不是整句）在所在句子里的含义。"""
+    user = f"""Sentence: {sentence}
+Selected phrase: {phrase}
+
+Explain ONLY the selected phrase as it is used in this sentence.
+
+Return JSON exactly in this shape:
+{{
+  "meaning": "这个短语在此处的中文意思（一句话，不罗列其他义项）",
+  "type": "短语类型，如 动词短语 / 名词短语 / 介词短语 / 习语 / 固定搭配",
+  "role": "它在这个句子里充当的成分，如 谓语 / 状语 / 定语 / 主语 / 宾语",
+  "note": "用法或搭配上的补充提醒（没有就留空字符串）"
+}}
+
+Rules: all values in Chinese and concise; never translate the whole sentence; \
+never list dictionary senses that do not apply here; if it is an idiom, say so in "type".
+"""
+    return [
+        {"role": "system", "content": SYSTEM_PHRASE},
+        {"role": "user", "content": user},
+    ]
+
+
+SYSTEM_PARSE = """You are an English syntax teacher for Chinese learners. \
+You always answer with a JSON object and nothing else. \
+You split sentences into contiguous, colour-coded parts without changing any word."""
+
+
 def build_parse_prompt(sentence: str) -> list[dict]:
-    """Return a short, structured explanation of the sentence's main clause and modifiers."""
+    """结构分析，外加一份覆盖整句的成分切分。
+
+    ``segments`` 给前端用来把整句按不同颜色显示：每段 text 必须是原句的
+    原文片段、按顺序排列、拼回去等于整句，不能改写或翻译。
+    """
     user = f"""Analyse the syntax of this English sentence:
 
 {sentence}
 
 Return JSON exactly in this shape:
 {{
+  "segments": [{{"text": "exact words from the sentence", "role": "subject|verb|object|complement|adverbial|clause|connector|other"}}],
   "main": {{"subject": "...", "verb": "...", "object": "...", "complement": "...", "adverbials": ["..."]}},
   "clauses": [{{"type": "subordinate|relative|participial|appositive", "text": "...", "role": "..."}}],
   "notes": "一句中文说明主干和难点"
 }}
+
+Rules for "segments":
+- Split the WHOLE sentence, in order, into contiguous pieces. Joining every "text" \
+  (keeping punctuation inside pieces) must reproduce the original sentence exactly: \
+  never add, drop or rewrite any word, never translate.
+- Assign each piece the role it plays: "subject", "verb", "object", "complement", \
+  "adverbial", "clause" (a subordinate/relative clause), "connector" (conjunctions \
+  and linking words), or "other" (determiners, punctuation-only pieces, leftovers).
+- Keep pieces meaningful: a whole noun phrase, verb phrase, prepositional phrase or \
+  subordinate clause. Aim for 3-10 pieces.
+- "main" and "clauses" describe the same sentence; they must agree with "segments".
 """
     return [
         {"role": "system", "content": SYSTEM_PARSE},

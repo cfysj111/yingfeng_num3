@@ -20,7 +20,8 @@
     pickedSenses: {},    // 用户点选的目标义项：lemma -> Set(义项文本)
     openedAt: 0,         // 打开时间，用来算阅读时长
     selection: [],       // 当前选中的 span 列表
-    tapSpan: null        // 手机点按单词时直接选中的那个 span
+    tapSpan: null,       // 手机点按单词时直接选中的那个 span
+    analysis: null       // 当前分析面板：句子/短语 + 视图切换与结果缓存
   };
 
   const articleBody = $("articleBody");
@@ -302,7 +303,10 @@
       }));
     } else {
       selBar.appendChild(btn("查这 " + spans.length + " 个词", function () { doLookup(spans); }));
-      selBar.appendChild(btn("整句解释", function () { doSentence(spans); }));
+      const ctx = selectionContext(spans);
+      selBar.appendChild(btn(ctx.isSentence ? "翻译 / 结构" : "含义 / 结构", function () {
+        openAnalysisPanel(spans, ctx);
+      }));
     }
 
     const first = spans[0].getBoundingClientRect();
@@ -377,6 +381,8 @@
   async function doLookup(spans) {
     hideBar();
     window.getSelection().removeAllRanges();
+    // 查词面板和分析面板共用同一个 drawer：切过去时让旧请求别再覆盖内容
+    state.analysis = null;
     // 兼容传入单个 span 的调用（历史上「查词」按钮曾传 spans[0]），
     // 统一成数组再走下面逻辑，避免 !spans.length 让请求被静默跳过。
     if (!spans) return;
@@ -506,42 +512,259 @@
     // 面板已打开时不重绘，状态变化靠下次查词体现
   }
 
-  async function doSentence(spans) {
-    hideBar();
+  /* ------------------------------------------------------------ 选区上下文
+     判断拖选的是「一整句」还是「句中的一个短语」。两者进同一个面板，
+     只是默认视图和两张卡不同：
+       句子 → 句子翻译 ↔ 结构分析
+       短语 → 短语含义 ↔ 所在句子的结构分析
+     结构分析始终用同一句原文（YF.sentenceAt），短语另外带上选区原文。 */
+  function selectionContext(spans) {
     const first = spans[0];
     const last = spans[spans.length - 1];
     const a = parseInt(first.getAttribute("data-a"), 10);
     const b = parseInt(last.getAttribute("data-b"), 10);
-    const sentence = YF.sentenceAt(state.data.text, a, b);
+    const text = (state.data && state.data.text) || "";
+    const selected = text.slice(a, b).trim();
+    const sentence = YF.sentenceAt(text, a, b);
+    const norm = function (s) {
+      return (s || "").replace(/[^0-9a-z\u4e00-\u9fff]/gi, "").toLowerCase();
+    };
+    const nSel = norm(selected);
+    const nSen = norm(sentence);
+
+    // 主判据：选区两端是否正好贴着句子边界（句首 / 句末标点）。
+    // 比"拿选区文本和 sentenceAt 的结果比长度"更稳：当右端已经越过句号时，
+    // sentenceAt 会把下一句一起带回来，纯长度比较会误判成短语。
+    const closers = "\"'”’)]）】」";
+    let l = a;
+    while (l > 0 && /\s/.test(text[l - 1])) l--;
+    while (l > 0 && closers.indexOf(text[l - 1]) >= 0) l--;
+    const leftOk = l === 0 || ".!?\n".indexOf(text[l - 1]) >= 0;
+    let r = b;
+    while (r < text.length && /\s/.test(text[r])) r++;
+    while (r < text.length && closers.indexOf(text[r]) >= 0) r++;
+    const endsInside = /[.!?]["'”’)]?\s*$/.test(selected);
+    const rightOk = endsInside || r >= text.length || ".!?\n".indexOf(text[r]) >= 0;
+
+    const isSentence = !!nSel && (
+      (leftOk && rightOk) ||
+      nSel === nSen ||
+      (nSel.length >= nSen.length * 0.92 && nSen.indexOf(nSel) >= 0)
+    );
+    return {
+      selected: selected,
+      sentence: sentence,
+      isSentence: isSentence,
+      count: spans.length
+    };
+  }
+
+  function openAnalysisPanel(spans, ctx) {
+    hideBar();
+    window.getSelection().removeAllRanges();
+    const a = state.analysis = {
+      kind: ctx.isSentence ? "sentence" : "phrase",
+      selected: ctx.selected,
+      sentence: ctx.sentence,
+      count: ctx.count,
+      view: ctx.isSentence ? "translate" : "phrase",
+      cache: {},
+      pending: {}
+    };
     panel.classList.add("show");
-    $("lookupWord").textContent = "句子";
-    $("lookupSub").textContent = spans.length + " 个词";
-    YF.clear($("lookupBody"));
+    const title = a.kind === "sentence" ? "整句解读"
+      : (a.selected.length > 28 ? a.selected.slice(0, 28) + "…" : a.selected);
+    $("lookupWord").textContent = title;
+    $("lookupSub").textContent = (a.kind === "sentence" ? "句子" : "短语") + " · " +
+      a.count + " 个词 · 点按钮在两种解读间切换";
+    renderAnalysisPanel();
+    void spans;
+  }
+
+  const ROLE_LABELS = {
+    subject: "主语", verb: "谓语", object: "宾语", complement: "补语",
+    adverbial: "状语", clause: "从句", connector: "连接词", other: "其他"
+  };
+  const ROLE_ORDER = ["subject", "verb", "object", "complement",
+                      "adverbial", "clause", "connector", "other"];
+
+  /* 面板骨架：顶部两个切换按钮 + 当前视图。切走再切回不重复请求（结果缓存）。 */
+  function renderAnalysisPanel() {
+    const a = state.analysis;
+    if (!a) return;
     const body = $("lookupBody");
-    body.appendChild(YF.el("div", { class: "sent", text: sentence }));
+    YF.clear(body);
+    const firstKey = a.kind === "sentence" ? "translate" : "phrase";
+    const tabs = [
+      { key: firstKey, label: a.kind === "sentence" ? "句子翻译" : "短语含义" },
+      { key: "parse", label: "结构分析" }
+    ];
+    const bar = YF.el("div", { class: "view-switch" });
+    tabs.forEach(function (tab) {
+      const b = YF.el("button", {
+        type: "button",
+        class: "view-tab" + (a.view === tab.key ? " on" : ""),
+        text: tab.label
+      });
+      b.addEventListener("click", function () {
+        if (a.view === tab.key) return;
+        a.view = tab.key;
+        renderAnalysisPanel();
+      });
+      bar.appendChild(b);
+    });
+    body.appendChild(bar);
+
+    const view = YF.el("div", { class: "analysis-view" });
+    body.appendChild(view);
+    if (a.cache[a.view]) renderAnalysisResult(a.view, a.cache[a.view], view);
+    else if (a.pending[a.view]) view.appendChild(loadingText(a.view));
+    else loadAnalysisView(a.view, view);
+  }
+
+  function loadingText(viewKey) {
+    const msg = viewKey === "parse" ? "正在分析句子结构……"
+      : (viewKey === "translate" ? "正在翻译这句话……" : "正在查这个短语的含义……");
+    return YF.el("div", { class: "loading", text: msg });
+  }
+
+  async function loadAnalysisView(viewKey, container) {
+    const a = state.analysis;
+    if (!a || a.pending[viewKey]) return;
+    a.pending[viewKey] = true;
+    YF.clear(container);
+    container.appendChild(loadingText(viewKey));
     if (!YF.hasKey()) {
-      body.appendChild(YF.el("div", { class: "muted", text: "请先在设置页配置模型 API Key，所选句子会发送给模型服务商分析。" }));
+      YF.clear(container);
+      container.appendChild(YF.el("div", { class: "muted", text:
+        "请先在设置页配置模型 API Key，所选内容会发送给模型服务商处理。" }));
+      a.pending[viewKey] = false;
       return;
     }
-    body.appendChild(YF.el("div", { class: "loading", text: "正在分析句子结构……" }));
     try {
       const cfg = YF.llmConfig();
-      const data = await YF.api("/api/analyze", { method: "POST", body: {
-        sentence: sentence, provider: cfg.provider, model: cfg.model,
+      const common = {
+        provider: cfg.provider, model: cfg.model,
         base_url: cfg.base_url, api_key: cfg.api_key
-      }});
-      renderSentenceAnalysis(data.analysis, body);
+      };
+      if (viewKey === "parse") {
+        const data = await YF.api("/api/analyze", {
+          method: "POST",
+          body: Object.assign({ sentence: a.sentence }, common)
+        });
+        a.cache[viewKey] = { analysis: data.analysis || {} };
+      } else {
+        const data = await YF.api("/api/explain", {
+          method: "POST",
+          body: Object.assign({
+            mode: viewKey === "translate" ? "translate" : "phrase",
+            phrase: a.selected,
+            sentence: a.sentence
+          }, common)
+        });
+        a.cache[viewKey] = { text: data.text || "", detail: data.detail || {} };
+      }
     } catch (err) {
-      YF.clear(body);
-      body.appendChild(YF.el("div", { class: "muted", text: err.message }));
+      a.cache[viewKey] = { error: err.message };
+    } finally {
+      a.pending[viewKey] = false;
+      // 用户可能已经切到另一张卡或改去查词：只在当前视图仍是它时重绘
+      if (state.analysis === a && a.view === viewKey) renderAnalysisPanel();
     }
   }
 
-  function renderSentenceAnalysis(analysis, body) {
-    YF.clear(body);
+  function renderAnalysisResult(viewKey, result, container) {
+    YF.clear(container);
+    if (result.error) {
+      container.appendChild(YF.el("div", { class: "muted", text: result.error }));
+      container.appendChild(retryButton(viewKey));
+      return;
+    }
+    if (viewKey === "parse") renderParseView(result.analysis || {}, container);
+    else if (viewKey === "translate") renderTranslateView(result, container);
+    else renderPhraseView(result, container);
+  }
+
+  function retryButton(viewKey) {
+    const b = YF.el("button", { class: "btn sm", text: "重新生成" });
+    b.addEventListener("click", function () {
+      const a = state.analysis;
+      if (!a) return;
+      delete a.cache[viewKey];
+      renderAnalysisPanel();
+    });
+    const row = YF.el("div", { class: "analysis-foot" });
+    row.appendChild(b);
+    return row;
+  }
+
+  function sourceSentence(sentence) {
+    return YF.el("div", { class: "field" }, [
+      YF.el("label", { text: "原句" }),
+      YF.el("div", { class: "sent", text: sentence })
+    ]);
+  }
+
+  function renderTranslateView(result, container) {
+    const a = state.analysis;
+    const d = result.detail || {};
+    container.appendChild(sourceSentence(a.sentence));
+    container.appendChild(YF.el("div", {
+      class: "translation", text: d.translation || result.text || ""
+    }));
+    if (d.literal) {
+      container.appendChild(YF.el("div", { class: "field" }, [
+        YF.el("label", { text: "对着原文看（直译）" }),
+        YF.el("div", { class: "sent", text: d.literal })
+      ]));
+    }
+    if (d.note) container.appendChild(YF.el("div", { class: "analysis-note", text: d.note }));
+    container.appendChild(retryButton("translate"));
+  }
+
+  function renderPhraseView(result, container) {
+    const a = state.analysis;
+    const d = result.detail || {};
+    container.appendChild(YF.el("div", { class: "phrase-head", text: a.selected }));
+    const tags = YF.el("div", { class: "phrase-tags" });
+    if (d.type) tags.appendChild(YF.el("span", { class: "chip", text: d.type }));
+    if (d.role) tags.appendChild(YF.el("span", { class: "chip plain", text: "句中作" + d.role }));
+    if (tags.children.length) container.appendChild(tags);
+    container.appendChild(YF.el("div", {
+      class: "phrase-meaning", text: d.meaning || result.text || ""
+    }));
+    if (d.note) container.appendChild(YF.el("div", { class: "analysis-note", text: d.note }));
+    container.appendChild(YF.el("div", { class: "field" }, [
+      YF.el("label", { text: "它所在的句子" }),
+      highlightedSentence(a.sentence, a.selected)
+    ]));
+    container.appendChild(retryButton("phrase"));
+  }
+
+  /* 把短语在整句里标出来；找不到就老老实实显示整句。 */
+  function highlightedSentence(sentence, phrase) {
+    const box = YF.el("div", { class: "sent" });
+    const needle = String(phrase || "").trim();
+    const at = needle ? sentence.toLowerCase().indexOf(needle.toLowerCase()) : -1;
+    if (at < 0) {
+      box.textContent = sentence;
+      return box;
+    }
+    box.appendChild(document.createTextNode(sentence.slice(0, at)));
+    box.appendChild(YF.el("mark", { text: sentence.slice(at, at + needle.length) }));
+    box.appendChild(document.createTextNode(sentence.slice(at + needle.length)));
+    return box;
+  }
+
+  /* 结构分析：先把整句按成分染色，再列主干 / 从句 / 提示。 */
+  function renderParseView(analysis, container) {
+    const a = state.analysis;
+    container.appendChild(renderColoredSentence(a.sentence, analysis.segments || []));
+
     const main = analysis.main || {};
-    const fields = [["主语", main.subject], ["谓语", main.verb], ["宾语", main.object], ["补语", main.complement]];
     const section = YF.el("div", { class: "syntax-main" });
+    const fields = [["主语", main.subject], ["谓语", main.verb],
+                    ["宾语", main.object], ["补语", main.complement]];
     fields.forEach(function (item) {
       if (item[1]) section.appendChild(YF.el("div", { class: "syntax-part" }, [
         YF.el("strong", { text: item[0] }), YF.el("span", { text: item[1] })
@@ -552,14 +775,62 @@
         YF.el("strong", { text: "状语" }), YF.el("span", { text: text })
       ]));
     });
-    body.appendChild(section);
+    if (section.children.length) {
+      container.appendChild(YF.el("div", { class: "syntax-label", text: "主干拆解" }));
+      container.appendChild(section);
+    }
     (analysis.clauses || []).forEach(function (clause) {
-      body.appendChild(YF.el("div", { class: "field" }, [
+      container.appendChild(YF.el("div", { class: "field" }, [
         YF.el("label", { text: (clause.type || "从句") + (clause.role ? " · " + clause.role : "") }),
         YF.el("div", { class: "sent", text: clause.text || "" })
       ]));
     });
-    if (analysis.notes) body.appendChild(YF.el("div", { class: "zh-def", text: analysis.notes }));
+    if (analysis.notes) container.appendChild(YF.el("div", { class: "zh-def", text: analysis.notes }));
+    container.appendChild(retryButton("parse"));
+  }
+
+  /* 用模型给的 segments 给整句上色。任何一段在原文里找不到就跳过，
+     未覆盖的原文照常输出，保证「整句话先写下来」这条永远成立。 */
+  function renderColoredSentence(sentence, segments) {
+    const wrap = YF.el("div", { class: "syntax-sentence" });
+    wrap.appendChild(YF.el("div", { class: "syntax-label", text: "整句 · 按成分着色" }));
+    const line = YF.el("div", { class: "syntax-line" });
+    const lower = sentence.toLowerCase();
+    let cursor = 0;
+    const used = [];
+    (segments || []).forEach(function (seg) {
+      const text = String(seg.text || "").trim();
+      if (!text) return;
+      const role = ROLE_LABELS[seg.role] ? seg.role : "other";
+      const at = lower.indexOf(text.toLowerCase(), cursor);
+      if (at < 0) return;
+      if (at > cursor) line.appendChild(document.createTextNode(sentence.slice(cursor, at)));
+      line.appendChild(YF.el("span", {
+        class: "seg seg-" + role,
+        title: ROLE_LABELS[role],
+        text: sentence.slice(at, at + text.length)
+      }));
+      used.push(role);
+      cursor = at + text.length;
+    });
+    if (cursor < sentence.length) line.appendChild(document.createTextNode(sentence.slice(cursor)));
+    wrap.appendChild(line);
+
+    const legend = YF.el("div", { class: "syntax-legend" });
+    const present = ROLE_ORDER.filter(function (role) { return used.indexOf(role) >= 0; });
+    if (!present.length) {
+      legend.appendChild(YF.el("span", { class: "muted", text:
+        "模型这次没给成分切分，已显示原句；点下方「重新生成」可再试。" }));
+    } else {
+      present.forEach(function (role) {
+        legend.appendChild(YF.el("span", { class: "legend-item legend-" + role }, [
+          YF.el("i", { class: "legend-dot" }),
+          document.createTextNode(ROLE_LABELS[role])
+        ]));
+      });
+    }
+    wrap.appendChild(legend);
+    return wrap;
   }
 
   /* ------------------------------------------------------------ 事件 */
