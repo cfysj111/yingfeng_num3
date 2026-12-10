@@ -11,29 +11,65 @@
     articles: [],
     data: null,          // 当前文章完整数据（tokens / paragraphs / annotations）
     marked: new Set(),   // 已标注的 lemma
-    favs: new Set(),     // 已收藏的 lemma
+    favs: new Set(),     // 已收藏的键：单词是 lemma，短语/句子是归一化原文
+    phrases: new Set(),  // 在「待学」里的短语/句子键
     targets: new Set(),  // 本文目标词
     reviewed: {},
     editingArticleId: null,
     generatedArticleId: null,
     queueWords: [],      // 生成弹窗里可挑的生词
+    queuePhrases: [],    // 生成弹窗里可挑的待学短语/句子
     pickedSenses: {},    // 用户点选的目标义项：lemma -> Set(义项文本)
     openedAt: 0,         // 打开时间，用来算阅读时长
     selection: [],       // 当前选中的 span 列表
     tapSpan: null,       // 手机点按单词时直接选中的那个 span
-    analysis: null       // 当前分析面板：句子/短语 + 视图切换与结果缓存
+    analysis: null,      // 当前分析面板：句子/短语 + 视图切换与结果缓存
+    clickMode: "single", // single | multi：单击选一个 / 单击累加
+    picked: [],          // 多词模式下选中的 span（按文章顺序）
+    ellipsis: new Set()  // 被「用 … 占位」的 span 的 data-a
   };
 
   const articleBody = $("articleBody");
   const selBar = $("selBar");
+  const wordMenu = $("wordMenu");
   const panel = $("lookupPanel");
+
+  /* localStorage：上次文章、阅读位置、点选模式都只记在这台浏览器。
+     线上是免登录共用一个库，写进服务端会串到别人那里。 */
+  const LS_ARTICLE = "yf.lastArticleId";
+  const LS_POS = "yf.readPos.";
+  const LS_MODE = "yf.clickMode";
+  function lsGet(key, fallback) {
+    try { const v = localStorage.getItem(key); return v === null ? fallback : v; }
+    catch (err) { return fallback; }
+  }
+  function lsSet(key, value) {
+    try { localStorage.setItem(key, String(value)); } catch (err) { /* 隐私模式忽略 */ }
+  }
+  function lsDel(key) {
+    try { localStorage.removeItem(key); } catch (err) { /* 忽略 */ }
+  }
 
   /* ------------------------------------------------------------ 启动 */
   async function init() {
     bindEvents();
-    await Promise.all([loadArticles(), loadFavorites()]);
+    state.clickMode = lsGet(LS_MODE, "single") === "multi" ? "multi" : "single";
+    renderClickMode();
+    setGenMode("specified");
+    await Promise.all([loadArticles(), loadFavorites(), loadPhrases()]);
     await refreshFoot();
+    await restoreLastArticle();
     openGenerateFromLink();
+  }
+
+  /* 切回阅读页时自动回到上次那篇、上次的位置。
+     文章已被删除或已标「读完了」→ 按约定回空状态。 */
+  async function restoreLastArticle() {
+    const id = parseInt(lsGet(LS_ARTICLE, "0"), 10);
+    if (!id) return;
+    const art = state.articles.find(function (a) { return a.id === id; });
+    if (!art || art.finished_at) { lsDel(LS_ARTICLE); return; }
+    try { await openArticle(id); } catch (err) { /* 打不开就留在空状态 */ }
   }
 
   /* /?words=bakery,comic 可以直接打开生成弹窗并带上目标词，
@@ -46,9 +82,10 @@
       return;
     }
     if (!words) return;
-    $("genTargets").value = words.split(/[\s,，;；、]+/)
-      .map(function (w) { return w.trim().toLowerCase(); })
+    $("genTargets").value = words.split(/[\n,，;；]+/)
+      .map(function (w) { return phraseKey(w); })
       .filter(Boolean).join("\n");
+    setGenMode("specified");
     openGenerate();
   }
 
@@ -68,6 +105,13 @@
       const data = await YF.api("/api/favorites");
       state.favs = new Set((data.favorites || []).map(function (f) { return f.lemma; }));
     } catch (err) { /* 收藏失败不影响阅读 */ }
+  }
+
+  async function loadPhrases() {
+    try {
+      const data = await YF.api("/api/phrases");
+      state.phrases = new Set((data.phrases || []).map(function (p) { return p.norm; }));
+    } catch (err) { /* 待学短语读不到不影响阅读 */ }
   }
 
   async function refreshFoot() {
@@ -107,7 +151,7 @@
   /* ------------------------------------------------------------ 打开文章 */
   async function openArticle(id) {
     try {
-      if (state.data) await saveReadProgress(state.data.article.id, Math.round(window.scrollY));
+      if (state.data) saveReadProgress(state.data.article.id, Math.round(window.scrollY));
       const data = await YF.api("/api/articles/" + id);
       state.data = data;
       state.marked = new Set((data.annotations || []).map(function (a) { return a.lemma; }));
@@ -117,7 +161,9 @@
       hideBar();
       renderArticle();
       renderList();
-      window.scrollTo({ top: data.article.read_position || 0, behavior: "auto" });
+      lsSet(LS_ARTICLE, id);
+      const pos = parseInt(lsGet(LS_POS + id, "0"), 10) || 0;
+      window.scrollTo({ top: pos, behavior: "auto" });
     } catch (err) {
       YF.toast(err.message, true);
     }
@@ -204,21 +250,29 @@
     YF.clear(reviews);
     box.open = !!finished;
     targets.forEach(function (word) {
-      const lemma = word.toLowerCase();
+      const isPhrase = word.indexOf(" ") >= 0;
+      const lemma = isPhrase ? phraseKey(word) : word.toLowerCase();
       const row = YF.el("div", { class: "target-review" });
       row.appendChild(YF.el("strong", { text: word }));
+      if (isPhrase) row.appendChild(YF.el("span", { class: "muted", text: " · 短语" }));
       if (senses && senses[lemma]) row.appendChild(YF.el("span", { class: "muted", text: " · " + senses[lemma] }));
       const check = state.data.article.meta && state.data.article.meta.check;
       const match = check && (check.matches || []).find(function (item) { return item.target === lemma; });
       const previous = state.reviewed[lemma];
       if (match) {
-        const status = match.mode === "exact" || match.mode === "inflection"
-          ? "出现形式：" + match.surfaces.join(", ")
-          : (match.mode === "family" ? "只出现词族派生词，目标词未覆盖" : "目标词缺失");
+        const status = match.mode === "phrase" ? "短语已原样出现"
+          : (match.mode === "phrase_wild" ? "框架已匹配（… 处可填任意词）"
+            : (match.mode === "exact" || match.mode === "inflection"
+              ? "出现形式：" + match.surfaces.join(", ")
+              : (match.mode === "family" ? "只出现词族派生词，目标词未覆盖" : "目标词缺失")));
         row.appendChild(YF.el("span", { class: "muted", text: " · " + status }));
       }
-      const covered = !match || match.mode === "exact" || match.mode === "inflection";
-      if (!finished) {
+      const covered = !match || match.mode === "exact" ||
+        match.mode === "inflection" || match.mode === "phrase" || match.mode === "phrase_wild";
+      if (isPhrase) {
+        // 短语不做逐词自检：是否学会自己判断，在「待学」里学完移出即可
+        row.appendChild(YF.el("span", { class: "muted", text: " · 短语目标，读完在正文里核对即可" }));
+      } else if (!finished) {
         row.appendChild(YF.el("span", { class: "muted", text: covered ? "读完后可自检" : "目标词未覆盖" }));
       } else if (!covered) {
         row.appendChild(YF.el("span", { class: "muted", text: "未覆盖，无法基于本文自检" }));
@@ -278,16 +332,99 @@
     return out;
   }
 
+  function byDomOrder(x, y) {
+    return (parseInt(x.getAttribute("data-a"), 10) || 0) -
+           (parseInt(y.getAttribute("data-a"), 10) || 0);
+  }
+
+  function spanKey(span) { return span.getAttribute("data-a"); }
+
+  function clearPickedClasses() {
+    ["picked", "ellipsis", "ellipsis-tail"].forEach(function (cls) {
+      articleBody.querySelectorAll("span.w." + cls).forEach(function (s) {
+        s.classList.remove(cls);
+      });
+    });
+  }
+
+  /* 连续占位只显示一个 …，其余在视觉上收起来。 */
+  function updateEllipsisTails() {
+    let prev = false;
+    state.picked.forEach(function (s) {
+      const isEll = state.ellipsis.has(spanKey(s));
+      s.classList.toggle("ellipsis-tail", isEll && prev);
+      prev = isEll;
+    });
+  }
+
+  /* 把一段 spans 设为多词模式的当前选择（拖选、逐词点选共用）。 */
+  function setPicked(spans) {
+    clearPickedClasses();
+    state.picked = spans.slice().sort(byDomOrder);
+    state.ellipsis = new Set();
+    state.picked.forEach(function (s) { s.classList.add("picked"); });
+    renderSelection();
+  }
+
+  function renderSelection() {
+    if (!state.picked.length) { hideBar(); return; }
+    state.selection = state.picked.slice();
+    showBar(state.picked, { composed: true });
+  }
+
   function onSelectionChange() {
     const spans = selectionWords();
-    if (!spans.length) { hideBar(); return; }
+    if (!spans.length) {
+      // 清掉原生选区也会触发 selectionchange，别把已点选的集合冲掉
+      if (state.clickMode === "multi" && state.picked.length) return;
+      hideBar();
+      return;
+    }
+    if (state.clickMode === "multi") {
+      setPicked(spans);
+      window.getSelection().removeAllRanges();
+      return;
+    }
     state.selection = spans;
     showBar(spans);
   }
 
-  function showBar(spans) {
+  function openWordMenu(span) {
+    YF.clear(wordMenu);
+    wordMenu.appendChild(btn("略去这个词", function () {
+      state.picked = state.picked.filter(function (s) { return s !== span; });
+      state.ellipsis.delete(spanKey(span));
+      span.classList.remove("picked", "ellipsis", "ellipsis-tail");
+      updateEllipsisTails();
+      wordMenu.classList.remove("show");
+      renderSelection();
+    }));
+    wordMenu.appendChild(btn("用 … 占位", function () {
+      state.ellipsis.add(spanKey(span));
+      span.classList.remove("picked");
+      span.classList.add("ellipsis");
+      updateEllipsisTails();
+      wordMenu.classList.remove("show");
+      renderSelection();
+    }));
+    const r = span.getBoundingClientRect();
+    wordMenu.classList.add("show");
+    const w = wordMenu.offsetWidth || 200;
+    wordMenu.style.left = Math.max(10, Math.min(r.left + r.width / 2 - w / 2,
+                                                window.innerWidth - w - 10)) + "px";
+    wordMenu.style.top = Math.max(10, r.top - 46) + "px";
+  }
+
+  function showBar(spans, opts) {
+    opts = opts || {};
+    const composed = !!opts.composed;
+    const ctx = selectionContext(spans, { composed: composed });
     YF.clear(selBar);
-    const single = spans.length === 1;
+    wordMenu.classList.remove("show");
+    if (composed) {
+      selBar.appendChild(YF.el("div", { class: "sel-preview", text: ctx.selected || "…" }));
+    }
+    const single = spans.length === 1 && !composed;
     const word = single ? spans[0].textContent : "";
     const lemma = single ? spans[0].getAttribute("data-l") : "";
     const isMarked = single && state.marked.has(lemma);
@@ -302,10 +439,18 @@
         annotate(spans[0], isFav ? "unfavorite" : "favorite");
       }));
     } else {
+      const key = phraseKey(ctx.selected);
+      const favOn = state.favs.has(key);
+      const queueOn = state.phrases.has(key);
       selBar.appendChild(btn("查这 " + spans.length + " 个词", function () { doLookup(spans); }));
-      const ctx = selectionContext(spans);
       selBar.appendChild(btn(ctx.isSentence ? "翻译 / 结构" : "含义 / 结构", function () {
         openAnalysisPanel(spans, ctx);
+      }));
+      selBar.appendChild(btn(favOn ? "取消收藏" : "收藏", function () {
+        toggleTextFavorite(ctx, key, favOn);
+      }));
+      selBar.appendChild(btn(queueOn ? "移出待学" : "加入待学", function () {
+        togglePhraseQueue(ctx, key, queueOn);
       }));
     }
 
@@ -315,7 +460,7 @@
     selBar.classList.add("show");
     const w = selBar.offsetWidth || 200;
     const left = Math.max(10, Math.min(cx - w / 2, window.innerWidth - w - 10));
-    const top = Math.max(10, Math.min(first.top, last.top) - 48);
+    const top = Math.max(10, Math.min(first.top, last.top) - (composed ? 84 : 48));
     selBar.style.left = left + "px";
     selBar.style.top = top + "px";
   }
@@ -333,8 +478,32 @@
 
   function hideBar() {
     selBar.classList.remove("show");
+    wordMenu.classList.remove("show");
+    clearPickedClasses();
     state.selection = [];
+    state.picked = [];
+    state.ellipsis = new Set();
     state.tapSpan = null;
+  }
+
+  function renderClickMode() {
+    const on = state.clickMode === "multi";
+    $("cmSingle").classList.toggle("on", !on);
+    $("cmMulti").classList.toggle("on", on);
+    $("cmSingle").setAttribute("aria-pressed", String(!on));
+    $("cmMulti").setAttribute("aria-pressed", String(on));
+    $("clickModeHint").textContent = on
+      ? "点词可累加；点已选中的词可「略去这个词」或「用 … 占位」；长按拖选仍可用。最终只拼点中的词，… 会在预览里合并。"
+      : "点一个词只选这一个；长按拖选可选连续的一段。";
+  }
+
+  function setClickMode(mode) {
+    if (state.clickMode === mode) return;
+    state.clickMode = mode;
+    lsSet(LS_MODE, mode);
+    hideBar();
+    window.getSelection().removeAllRanges();
+    renderClickMode();
   }
 
   /* ------------------------------------------------------------ 标注 */
@@ -357,7 +526,7 @@
     try {
       const res = await YF.api("/api/annotate", { method: "POST", body: tokenPayload(span, action) });
       const lemma = span.getAttribute("data-l");
-      if (action === "unknown") { state.marked.add(lemma); YF.toast("已加入生词队列"); }
+      if (action === "unknown") { state.marked.add(lemma); YF.toast("已加入待学"); }
       else if (action === "unmark") {
         state.marked.delete(lemma);
         YF.toast(res.state && res.state.status === "known" ? "已标为软掌握" : "已撤销本次标注");
@@ -371,6 +540,83 @@
       refreshFoot();
       if (panel.classList.contains("show")) {
         markPanelButtons(res.state);
+      }
+    } catch (err) {
+      YF.toast(err.message, true);
+    }
+  }
+
+  /* ------------------------------------------------------------ 短语 / 句子
+     多选时除了查词和解读，还可以把整段内容收藏或放进「待学」。
+     两者都用「小写 + 空白压缩」的原文做键，和单词的 lemma 互不冲突。 */
+  function phraseKey(text) {
+    return (text || "").trim().toLowerCase().replace(/\s+/g, " ");
+  }
+
+  /* 面板里已经生成过译文/含义时一并存下来，收藏页和待学卡就不会只剩一段英文。 */
+  function selectionNote(selected) {
+    const a = state.analysis;
+    if (!a || phraseKey(a.selected) !== phraseKey(selected)) return "";
+    const view = a.kind === "sentence" ? "translate" : "phrase";
+    const result = a.cache && a.cache[view];
+    if (!result || !result.text) return "";
+    return String(result.text).slice(0, 300);
+  }
+
+  async function toggleTextFavorite(ctx, key, on) {
+    hideBar();
+    window.getSelection().removeAllRanges();
+    try {
+      if (on) {
+        await YF.api("/api/favorites/remove", {
+          method: "POST", body: { lemma: key, sentence: ctx.sentence || null }
+        });
+        state.favs.delete(key);
+        YF.toast("已取消收藏");
+      } else {
+        await YF.api("/api/favorites/add", {
+          method: "POST", body: {
+            kind: ctx.isSentence ? "sentence" : "phrase",
+            text: ctx.selected,
+            sentence: ctx.sentence,
+            note: selectionNote(ctx.selected),
+            article_id: state.data.article.id,
+            title: state.data.article.title
+          }
+        });
+        state.favs.add(key);
+        YF.toast(ctx.isSentence ? "已收藏这个句子" : "已收藏这个短语");
+      }
+      refreshFoot();
+    } catch (err) {
+      YF.toast(err.message, true);
+    }
+  }
+
+  async function togglePhraseQueue(ctx, key, on) {
+    hideBar();
+    window.getSelection().removeAllRanges();
+    try {
+      if (on) {
+        await YF.api("/api/phrases", {
+          method: "POST", body: { action: "remove", norm: key }
+        });
+        state.phrases.delete(key);
+        YF.toast("已移出待学");
+      } else {
+        await YF.api("/api/phrases", {
+          method: "POST", body: {
+            action: "add",
+            kind: ctx.isSentence ? "sentence" : "phrase",
+            text: ctx.selected,
+            sentence: ctx.sentence,
+            note: selectionNote(ctx.selected),
+            article_id: state.data.article.id,
+            title: state.data.article.title
+          }
+        });
+        state.phrases.add(key);
+        YF.toast("已加入待学");
       }
     } catch (err) {
       YF.toast(err.message, true);
@@ -518,13 +764,31 @@
        句子 → 句子翻译 ↔ 结构分析
        短语 → 短语含义 ↔ 所在句子的结构分析
      结构分析始终用同一句原文（YF.sentenceAt），短语另外带上选区原文。 */
-  function selectionContext(spans) {
+  function selectionContext(spans, opts) {
+    opts = opts || {};
+    const composed = !!opts.composed;
     const first = spans[0];
     const last = spans[spans.length - 1];
     const a = parseInt(first.getAttribute("data-a"), 10);
     const b = parseInt(last.getAttribute("data-b"), 10);
     const text = (state.data && state.data.text) || "";
-    const selected = text.slice(a, b).trim();
+    let selected;
+    if (composed) {
+      // 只拼点中的词：被「略去」的词已不在 spans 里，自然不会带进来；
+      // 被「用 … 占位」的词显示成 …，连续 … 合并为一个。
+      const parts = [];
+      spans.forEach(function (s) {
+        parts.push(state.ellipsis.has(spanKey(s)) ? "…" : (s.textContent || "").trim());
+      });
+      const merged = [];
+      parts.forEach(function (p) {
+        if (p === "…" && merged.length && merged[merged.length - 1] === "…") return;
+        merged.push(p);
+      });
+      selected = merged.join(" ").replace(/\s+/g, " ").trim();
+    } else {
+      selected = text.slice(a, b).trim();
+    }
     const sentence = YF.sentenceAt(text, a, b);
     const norm = function (s) {
       return (s || "").replace(/[^0-9a-z\u4e00-\u9fff]/gi, "").toLowerCase();
@@ -546,7 +810,7 @@
     const endsInside = /[.!?]["'”’)]?\s*$/.test(selected);
     const rightOk = endsInside || r >= text.length || ".!?\n".indexOf(text[r]) >= 0;
 
-    const isSentence = !!nSel && (
+    const isSentence = !composed && !!nSel && (
       (leftOk && rightOk) ||
       nSel === nSen ||
       (nSel.length >= nSen.length * 0.92 && nSen.indexOf(nSel) >= 0)
@@ -745,14 +1009,41 @@
   function highlightedSentence(sentence, phrase) {
     const box = YF.el("div", { class: "sent" });
     const needle = String(phrase || "").trim();
-    const at = needle ? sentence.toLowerCase().indexOf(needle.toLowerCase()) : -1;
-    if (at < 0) {
-      box.textContent = sentence;
+    if (!needle) { box.textContent = sentence; return box; }
+    const lower = sentence.toLowerCase();
+    const at = lower.indexOf(needle.toLowerCase());
+    if (at >= 0) {
+      box.appendChild(document.createTextNode(sentence.slice(0, at)));
+      box.appendChild(YF.el("mark", { text: sentence.slice(at, at + needle.length) }));
+      box.appendChild(document.createTextNode(sentence.slice(at + needle.length)));
       return box;
     }
-    box.appendChild(document.createTextNode(sentence.slice(0, at)));
-    box.appendChild(YF.el("mark", { text: sentence.slice(at, at + needle.length) }));
-    box.appendChild(document.createTextNode(sentence.slice(at + needle.length)));
+    // 非连续短语 / 带 … 的框架：整串找不到，改成按词分别高亮
+    const words = needle.split(/\s+/).filter(function (w) {
+      return w && w !== "…" && w !== "...";
+    });
+    const marks = [];
+    words.forEach(function (w) {
+      const safe = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp("\\b" + safe + "\\b", "gi");
+      let m;
+      while ((m = re.exec(sentence)) !== null) marks.push([m.index, m.index + m[0].length]);
+    });
+    if (!marks.length) { box.textContent = sentence; return box; }
+    marks.sort(function (x, y) { return x[0] - y[0]; });
+    const merged = [];
+    marks.forEach(function (r) {
+      const last = merged[merged.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+      else merged.push(r.slice());
+    });
+    let cursor = 0;
+    merged.forEach(function (r) {
+      if (r[0] > cursor) box.appendChild(document.createTextNode(sentence.slice(cursor, r[0])));
+      box.appendChild(YF.el("mark", { text: sentence.slice(r[0], r[1]) }));
+      cursor = r[1];
+    });
+    if (cursor < sentence.length) box.appendChild(document.createTextNode(sentence.slice(cursor)));
     return box;
   }
 
@@ -836,26 +1127,58 @@
   /* ------------------------------------------------------------ 事件 */
   function bindEvents() {
     document.addEventListener("mouseup", function (e) {
-      if (selBar.contains(e.target) || panel.contains(e.target)) return;
+      if (selBar.contains(e.target) || panel.contains(e.target) ||
+          wordMenu.contains(e.target)) return;
       setTimeout(function () {
         // 点按单词时 click 已经把工具条弹出来了，别被折叠选区关掉
         if (state.tapSpan) return;
+        if (state.clickMode === "multi") {
+          // 折叠选区（点词）交给 click 处理；有拖选才转成多词选择
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed && selectionWords().length) onSelectionChange();
+          return;
+        }
         onSelectionChange();
       }, 0);
     });
     document.addEventListener("mousedown", function (e) {
-      if (selBar.contains(e.target)) return;
+      if (selBar.contains(e.target) || wordMenu.contains(e.target)) return;
       state.tapSpan = null;
       if (!articleBody.contains(e.target)) hideBar();
     });
 
     /* 手机点按：点一下单词就弹出「查词 / 标记生词 / 收藏」工具条。
        原逻辑只认 mouseup + 非折叠选区，触屏点按既没有选区、部分浏览器
-       也不派发 mouseup，所以点了没反应；桌面端单击同样受益。 */
+       也不派发 mouseup，所以点了没反应；桌面端单击同样受益。
+       多词模式下单击改为累加 / 弹二选一菜单。 */
     articleBody.addEventListener("click", function (e) {
       const sel = window.getSelection();
-      if (sel && !sel.isCollapsed && selectionWords().length) return; // 拖选交给选区逻辑
       const span = e.target && e.target.closest ? e.target.closest("span.w") : null;
+      if (state.clickMode === "multi") {
+        if (sel && !sel.isCollapsed && selectionWords().length) return; // 拖选交给选区逻辑
+        if (!span || !articleBody.contains(span)) return;               // 点空白不清空多选
+        const key = spanKey(span);
+        if (state.ellipsis.has(key)) {
+          // 已占位的词再点一下：还原成普通选中
+          state.ellipsis.delete(key);
+          span.classList.remove("ellipsis", "ellipsis-tail");
+          span.classList.add("picked");
+          updateEllipsisTails();
+          renderSelection();
+          return;
+        }
+        if (state.picked.indexOf(span) >= 0) {
+          openWordMenu(span);
+          return;
+        }
+        state.picked.push(span);
+        state.picked.sort(byDomOrder);
+        span.classList.add("picked");
+        window.getSelection().removeAllRanges();
+        renderSelection();
+        return;
+      }
+      if (sel && !sel.isCollapsed && selectionWords().length) return; // 拖选交给选区逻辑
       if (!span || !articleBody.contains(span)) {
         state.tapSpan = null;
         hideBar();
@@ -885,6 +1208,13 @@
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") { hideBar(); panel.classList.remove("show"); }
     });
+
+    $("cmSingle").addEventListener("click", function () { setClickMode("single"); });
+    $("cmMulti").addEventListener("click", function () { setClickMode("multi"); });
+    Array.prototype.forEach.call(
+      document.querySelectorAll('input[name="genMode"]'), function (radio) {
+        radio.addEventListener("change", function () { setGenMode(radio.value); });
+      });
 
     $("lookupClose").addEventListener("click", function () { panel.classList.remove("show"); });
 
@@ -981,14 +1311,10 @@
     } catch (err) { YF.toast(err.message, true); }
   }
 
-  async function saveReadProgress(articleId, position) {
+  function saveReadProgress(articleId, position) {
     if (!articleId) return;
-    try {
-      await YF.api("/api/articles/" + articleId + "/progress", {
-        method: "POST", body: { position: position }
-      });
-      if (state.data && state.data.article.id === articleId) state.data.article.read_position = position;
-    } catch (err) { /* 阅读位置保存失败不影响当前阅读 */ }
+    lsSet(LS_POS + articleId, position);
+    if (state.data && state.data.article.id === articleId) state.data.article.read_position = position;
   }
 
   async function savePaste() {
@@ -1058,6 +1384,8 @@
     if (!window.confirm("确定删除这篇文章吗？（标注和收藏会一起删掉）")) return;
     try {
       await YF.api("/api/articles/" + state.data.article.id, { method: "DELETE" });
+      lsDel(LS_ARTICLE);
+      lsDel(LS_POS + state.data.article.id);
       state.data = null;
       $("readerView").hidden = true;
       $("emptyState").hidden = false;
@@ -1070,20 +1398,29 @@
   }
 
   /* ------------------------------------------------------------ 生成：选词与义项
-     目标词有两个入口：从生词队列点选（写进 textarea），或直接在 textarea 手打。
-     textarea 是唯一事实来源，所以两个入口不会打架。 */
+     目标有两个入口：从「待学」点选（写进 textarea），或直接在 textarea 手打。
+     textarea 是唯一事实来源，所以两个入口不会打架。短语按整串当作一个目标。 */
   function openGenerate() {
     $("genMask").classList.add("show");
     loadQueueForGenerate();
     refreshSenses();
   }
 
+  function setGenMode(mode) {
+    const random = mode === "random";
+    $("genSpecified").hidden = random;
+    $("genRandom").hidden = !random;
+    const radio = document.querySelector('input[name="genMode"][value="' +
+      (random ? "random" : "specified") + '"]');
+    if (radio) radio.checked = true;
+  }
+
+  /* 目标输入按「行 / 逗号」分割，不再按空格拆：短语本身带空格，
+     按空格拆会把 "put the bread" 变成三个单词。 */
   function targetWords() {
     const raw = $("genTargets").value || "";
     const seen = {};
-    return raw.split(/[\s,，;；、]+/).map(function (w) {
-      return w.trim().toLowerCase();
-    }).filter(function (w) {
+    return raw.split(/[\n,，;；]+/).map(phraseKey).filter(function (w) {
       if (!w || seen[w]) return false;
       seen[w] = true;
       return true;
@@ -1092,7 +1429,7 @@
 
   function setTargetWords(list) {
     const seen = {};
-    const clean = list.filter(function (w) {
+    const clean = list.map(phraseKey).filter(function (w) {
       if (!w || seen[w]) return false;
       seen[w] = true;
       return true;
@@ -1102,22 +1439,25 @@
     refreshSenses();
   }
 
-  function toggleTarget(word) {
+  function toggleTarget(text) {
+    const key = phraseKey(text);
     const list = targetWords();
-    const at = list.indexOf(word);
-    if (at >= 0) list.splice(at, 1); else list.push(word);
+    const at = list.indexOf(key);
+    if (at >= 0) list.splice(at, 1); else list.push(key);
     setTargetWords(list);
   }
 
   async function loadQueueForGenerate() {
     const box = $("genPickList");
     YF.clear(box);
-    box.appendChild(YF.el("span", { class: "muted", text: "正在读队列……" }));
+    box.appendChild(YF.el("span", { class: "muted", text: "正在读待学……" }));
     try {
       const data = await YF.api("/api/queue");
       state.queueWords = (data.words || []).slice(0, 40);
+      state.queuePhrases = (data.phrases || []).slice(0, 20);
     } catch (err) {
       state.queueWords = [];
+      state.queuePhrases = [];
       YF.toast(err.message, true);
     }
     renderQueuePicks();
@@ -1127,23 +1467,34 @@
     const box = $("genPickList");
     if (!box) return;
     YF.clear(box);
-    if (!state.queueWords.length) {
-      box.appendChild(YF.el("span", { class: "muted", text: "队列还是空的：先去文章里标几个生词。" }));
+    if (!state.queueWords.length && !state.queuePhrases.length) {
+      box.appendChild(YF.el("span", { class: "muted",
+        text: "待学还是空的：先去文章里标几个生词，或把短语加入待学。" }));
       return;
     }
     const chosen = new Set(targetWords());
-    state.queueWords.forEach(function (w) {
-      const on = chosen.has(w.lemma);
-      const pick = YF.el("button", {
-        type: "button",
-        class: "pick" + (on ? " on" : ""),
-        title: w.zh || w.lemma
+    if (state.queueWords.length) {
+      box.appendChild(YF.el("div", { class: "pick-group", text: "单词" }));
+      state.queueWords.forEach(function (w) {
+        box.appendChild(pickChip(w.lemma, w.zh, chosen.has(w.lemma)));
       });
-      pick.appendChild(document.createTextNode(w.lemma));
-      if (w.zh) pick.appendChild(YF.el("span", { class: "zh", text: w.zh }));
-      pick.addEventListener("click", function () { toggleTarget(w.lemma); });
-      box.appendChild(pick);
+    }
+    if (state.queuePhrases.length) {
+      box.appendChild(YF.el("div", { class: "pick-group", text: "短语 / 句子" }));
+      state.queuePhrases.forEach(function (p) {
+        box.appendChild(pickChip(p.text, p.note, chosen.has(phraseKey(p.text))));
+      });
+    }
+  }
+
+  function pickChip(text, hint, on) {
+    const pick = YF.el("button", {
+      type: "button", class: "pick" + (on ? " on" : ""), title: hint || text
     });
+    pick.appendChild(document.createTextNode(text));
+    if (hint) pick.appendChild(YF.el("span", { class: "zh", text: hint }));
+    pick.addEventListener("click", function () { toggleTarget(text); });
+    return pick;
   }
 
   let sensesTimer = null;
@@ -1155,15 +1506,24 @@
   async function refreshSenses() {
     const box = $("genSensePicker");
     if (!box) return;
-    const words = targetWords().slice(0, 12);
+    const all = targetWords();
+    // 短语没有词表义项可选，只给单词列释义
+    const words = all.filter(function (w) { return w.indexOf(" ") < 0; }).slice(0, 12);
     YF.clear(box);
     // 目标词被移除后，它已选的义项也一并丢掉
     Object.keys(state.pickedSenses).forEach(function (word) {
       if (words.indexOf(word) < 0) delete state.pickedSenses[word];
     });
-    if (!words.length) {
+    if (!all.length) {
       box.appendChild(YF.el("div", {
         class: "hint", text: "选了目标词后，这里会列出它在词表里的所有可能含义。"
+      }));
+      return;
+    }
+    if (!words.length) {
+      box.appendChild(YF.el("div", {
+        class: "hint",
+        text: "短语目标不用选义项：模型会把短语按原样写进文章，具体意思由上下文决定。"
       }));
       return;
     }
@@ -1228,26 +1588,36 @@
     $("genGo").disabled = true;
     try {
       const cfg = YF.llmConfig();
-      const data = await YF.api("/api/generate", {
-        method: "POST",
-        body: {
-          n: parseInt($("genCount").value, 10) || 6,
-          length: parseInt($("genLength").value, 10) || 400,
-          topic: $("genTopic").value.trim(),
-          targets: targetWords(),
-          senses: Object.assign({}, pickedSenseMap(), parseSenses($("genSenses").value)),
-          provider: cfg.provider, model: cfg.model,
-          base_url: cfg.base_url, api_key: cfg.api_key
-        }
-      });
+      const mode = (document.querySelector('input[name="genMode"]:checked') || {}).value || "specified";
+      const payload = {
+        mode: mode,
+        length: parseInt($("genLength").value, 10) || 400,
+        topic: $("genTopic").value.trim(),
+        provider: cfg.provider, model: cfg.model,
+        base_url: cfg.base_url, api_key: cfg.api_key
+      };
+      if (mode === "random") {
+        payload.random_words = Math.max(0, parseInt($("genRandomWords").value, 10) || 0);
+        payload.random_phrases = Math.max(0, parseInt($("genRandomPhrases").value, 10) || 0);
+      } else {
+        payload.targets = targetWords();
+        payload.senses = Object.assign({}, pickedSenseMap(), parseSenses($("genSenses").value));
+      }
+      const data = await YF.api("/api/generate", { method: "POST", body: payload });
       const c = data.check || {};
       const details = (c.matches || []).map(function (m) {
-        return m.target + ": " + (m.mode === "exact" || m.mode === "inflection" ? m.surfaces.join(", ") : (m.mode === "family" ? "词族提示，未覆盖" : "缺失"));
+        const label = m.mode === "phrase" ? "短语已原样出现"
+          : (m.mode === "phrase_wild" ? "框架已匹配（… 处可填任意词）"
+            : (m.mode === "exact" || m.mode === "inflection" ? m.surfaces.join(", ")
+              : (m.mode === "family" ? "词族提示，未覆盖" : "缺失")));
+        return m.target + ": " + label;
       }).join("\n");
+      const drawn = data.random_targets || [];
+      const drawnText = drawn.length ? "\n本次随机抽到：" + drawn.join("、") : "";
       box.textContent = "检查 " + Math.round((c.strict_hit_rate || 0) * 100) + "% · " +
         (c.word_count || 0) + " 词 · " + data.attempts + " 次尝试" +
         (data.ok_quality ? " · 通过程序检查" : " · 未通过程序检查") + "\n" + details +
-        "\n" + (c.reasons || []).join("；") +
+        drawnText + "\n" + (c.reasons || []).join("；") +
         "\n词形覆盖不代表目标含义、语言自然度或难度已验证，请阅读核对。";
       state.generatedArticleId = data.id;
       $("genOpen").hidden = false;

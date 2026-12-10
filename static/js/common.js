@@ -207,7 +207,7 @@ window.YF = (function () {
 
   /* ---------------------------------------------------------- 状态 */
   function statusLabel(status) {
-    return ({ unseen: "未开始", unknown: "待学", learning: "巩固中",
+    return ({ unseen: "未开始", unknown: "待复习", learning: "巩固中",
               known: "软掌握", mastered: "当前掌握（可复查）" })[status] || status;
   }
 

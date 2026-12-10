@@ -4,9 +4,9 @@
 第 1 周的范围：能读、能标、能查、能导出。
 
     GET  /                      阅读器
-    GET  /queue                 生词队列
+    GET  /queue                 待学（单词 + 短语 / 句子）
     GET  /wordbank              单词库（已掌握 / 未掌握 / 全部单词）
-    GET  /favorites             收藏
+    GET  /favorites             收藏（单词 / 短语 / 句子）
     GET  /settings              设置
 
     GET  /api/bootstrap         页面初始化要用的一切
@@ -16,13 +16,16 @@
     DEL  /api/articles/<id>     删除文章
     POST /api/articles/<id>/finish   标记"读完了"
     POST /api/annotate          标注 / 取消 / 收藏
-    GET  /api/queue             生词队列
+    GET  /api/queue             待学（单词按状态分组 + 短语列表）
     GET  /api/wordbank          单词库（三视图 / 搜索 / 分页）
     POST /api/wordbank/master   队列里点「已掌握」
     POST /api/wordbank/mark     单词库里点「标记」
     POST /api/wordbank/action   单词库卡片：掌握 / 未掌握 / 标记
     GET  /api/favorites         收藏列表
-    POST /api/favorites/remove  删除收藏
+    POST /api/favorites/add     收藏短语 / 句子（单词也可）
+    POST /api/favorites/remove  删除收藏（按 id 或 词 + 句）
+    GET  /api/phrases           待学短语 / 句子列表
+    POST /api/phrases           加入 / 移出待学短语
     GET  /api/lookup            查词
     POST /api/explain           词在句中的意思 / 整句翻译 / 短语含义（mode）
     POST /api/settings          保存设置
@@ -61,7 +64,7 @@ SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
 
 # 改代码后记得改这个标记：页面和启动横幅都会显示它，
 # 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
-APP_BUILD = "v2.2-dev1 · 2026-12-07"
+APP_BUILD = "v2.4 · 2026-12-10"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -602,6 +605,8 @@ def api_finish(article_id: int):
                                    checker_mod.CheckConfig(allow_family=False))
         covered = {item.target for item in actual.matches if item.mode in ("exact", "inflection")}
         for word in dict.fromkeys(before.get("targets") or []):
+            if " " in word.strip():
+                continue          # 短语不是单词，不写曝光事件
             word = lemma_mod.normalize(word)
             if not word or word not in covered or db.has_article_exposure(article_id, word):
                 continue
@@ -747,6 +752,8 @@ def api_review():
     result = data.get("result")
     if not lemma or result not in ("remembered", "unsure"):
         return fail("请选择本次是否能理解")
+    if " " in lemma:
+        return fail("短语不支持逐词自检，可在待学里直接学完移出")
     article = db.get_article(article_id) if article_id else None
     if not article or lemma not in {lemma_mod.normalize(w) for w in (article.get("targets") or [])}:
         return fail("该词不属于这篇文章的复习目标", 400)
@@ -810,6 +817,7 @@ def api_queue():
         w["cefr"] = freq.cefr_of(w["lemma"])
         w["zh"] = freq.define(w["lemma"])
         w["label"] = states.STATUS_LABELS.get(w["status"], w["status"])
+    summary["phrases"] = db.list_phrases()
     return ok(**summary, labels=states.STATUS_LABELS, order=states.STATUSES)
 
 
@@ -817,19 +825,92 @@ def api_queue():
 def api_favorites():
     items = db.list_favorites()
     for item in items:
-        item["zh"] = freq.define(item["lemma"])
+        item["kind"] = item.get("kind") or "word"
+        # 只有单词才有词典释义；短语/句子的中文来自收藏时附带的备注
+        item["zh"] = (freq.define(item["lemma"]) if item["kind"] == "word"
+                      else (item.get("note") or ""))
     return ok(favorites=items)
+
+
+def _clean_phrase_text(raw: str) -> str:
+    """短语/句子原文：保留大小写与标点，只压缩空白。"""
+    return " ".join((raw or "").strip().split())
+
+
+@app.route("/api/favorites/add", methods=["POST"])
+def api_favorite_add():
+    """收藏短语或句子（单词也可以走这里）。"""
+    data = body()
+    kind = (data.get("kind") or "phrase").strip()
+    if kind not in ("word", "phrase", "sentence"):
+        return fail("收藏类型无效")
+    text = _clean_phrase_text(data.get("text") or data.get("surface") or "")
+    if not text:
+        return fail("缺少要收藏的内容")
+    article_id = data.get("article_id")
+    article = db.get_article(article_id) if article_id else None
+    title = (data.get("title") or (article["title"] if article else "")).strip()
+    sentence = _clean_phrase_text(data.get("sentence") or "")
+    note = (data.get("note") or "").strip()[:400]
+    if kind == "word":
+        lemma = lemma_mod.normalize(text)
+        if not lemma:
+            return fail("缺少单词")
+        db.add_favorite(lemma, text, sentence, article_id, title, kind="word")
+    else:
+        db.add_favorite(db.phrase_key(text), text, sentence, article_id, title,
+                        kind=kind, note=note)
+    return ok(favorite=True, kind=kind)
 
 
 @app.route("/api/favorites/remove", methods=["POST"])
 def api_favorite_remove():
     data = body()
+    favorite_id = data.get("id")
+    if favorite_id:
+        return ok(removed=db.remove_favorite_by_id(int(favorite_id)))
     lemma = lemma_mod.normalize(data.get("lemma") or "")
     if not lemma:
         return fail("缺少单词")
     removed = db.remove_favorite(lemma, data.get("sentence") or None)
     db.log_event(lemma, "unfavorite")
     return ok(removed=removed)
+
+
+@app.route("/api/phrases", methods=["GET"])
+def api_phrases():
+    return ok(phrases=db.list_phrases(), count=len(db.phrase_keys()))
+
+
+@app.route("/api/phrases", methods=["POST"])
+def api_phrase_action():
+    """待学短语：加入 / 移出。"""
+    data = body()
+    action = (data.get("action") or "add").strip()
+    if action == "add":
+        text = _clean_phrase_text(data.get("text") or "")
+        if not text:
+            return fail("缺少短语内容")
+        kind = (data.get("kind") or "phrase").strip()
+        if kind not in ("phrase", "sentence"):
+            kind = "phrase"
+        article_id = data.get("article_id")
+        article = db.get_article(article_id) if article_id else None
+        try:
+            item = db.add_phrase(
+                text, kind=kind,
+                sentence=_clean_phrase_text(data.get("sentence") or ""),
+                article_id=article_id,
+                article_title=(data.get("title") or (article["title"] if article else "")).strip(),
+                note=(data.get("note") or "").strip()[:400],
+            )
+        except ValueError as exc:
+            return fail(str(exc))
+        return ok(phrase=item, count=len(db.phrase_keys()))
+    if action in ("remove", "master"):
+        removed = db.remove_phrase(data.get("norm") or data.get("text") or "")
+        return ok(removed=removed, count=len(db.phrase_keys()))
+    return fail("未知的操作")
 
 
 # ---------------------------------------------------------------------------
@@ -1133,6 +1214,47 @@ def api_test_llm():
 # ---------------------------------------------------------------------------
 # 生成（第 2 周功能，先接上便于联调）
 # ---------------------------------------------------------------------------
+_WORD_TARGET_RE = re.compile(r"[a-z]+(?:['-][a-z]+)*")
+_ELLIPSIS = "…"
+
+
+def _clean_target(raw: str) -> str:
+    """归一化生成目标。
+
+    单词走词形还原；多词目标保留词序，允许 … 作为通配占位（框架）。
+    不再限制目标个数，也不再限制短语必须是 2—6 个词。
+    """
+    text = " ".join((raw or "").strip().lower().split())
+    text = text.replace("...", _ELLIPSIS).strip(".,;:!?\"'“”‘’()[]{}<>—–- ")
+    if not text:
+        return ""
+    parts = text.split()
+    for part in parts:
+        if part != _ELLIPSIS and not _WORD_TARGET_RE.fullmatch(part):
+            return ""
+    if len(parts) == 1 and parts[0] != _ELLIPSIS:
+        return lemma_mod.normalize(parts[0])
+    return " ".join(parts)
+
+
+def _random_targets(n_words: int, n_phrases: int) -> list[str]:
+    """只从「待学」里随机抽：单词来自 word_state，短语来自 phrases（不含整句）。"""
+    import random
+
+    words = db.review_candidates(100000)
+    phrases = [p["norm"] for p in db.list_phrases()
+               if (p.get("kind") or "phrase") != "sentence"]
+    random.shuffle(words)
+    random.shuffle(phrases)
+    picked = words[:n_words] + phrases[:n_phrases]
+    out = []
+    for text in picked:
+        clean = _clean_target(text)
+        if clean:
+            out.append(clean)
+    return list(dict.fromkeys(out))
+
+
 @app.route("/api/generate", methods=["POST"])
 @ai_service.endpoint(lambda: PLATFORM_AI_ENABLED)
 def api_generate():
@@ -1152,34 +1274,37 @@ def api_generate():
 
     raw_targets = data.get("targets") or []
     if not isinstance(raw_targets, list) or any(not isinstance(w, str) for w in raw_targets):
-        return fail("目标词应为单词列表")
-    targets = list(dict.fromkeys(lemma_mod.normalize(t) for t in raw_targets if t.strip()))
-    if len(targets) > 8 or any(not re.fullmatch(r"[a-z]+(?:['-][a-z]+)*", w) for w in targets):
-        return fail("请填写 1—8 个英文单词，短语暂不作为生成目标")
+        return fail("目标应为单词或短语列表")
+    targets = []
+    for raw in raw_targets:
+        clean = _clean_target(raw)
+        if not clean:
+            return fail("目标只能是英文单词、多词短语，或带 … 占位的框架")
+        targets.append(clean)
+    targets = list(dict.fromkeys(targets))
     raw_senses = data.get("senses") or {}
     if not isinstance(raw_senses, dict):
         return fail("目标含义格式无效")
     try:
-        count = max(1, min(8, int(data.get("n") or settings.get("target_count") or 6)))
         length = max(250, min(1000, int(data.get("length") or 400)))
         max_attempts = max(1, min(3, int(data.get("max_attempts") or 3)))
     except (TypeError, ValueError):
-        return fail("目标词数或文章长度格式无效")
+        return fail("文章长度格式无效")
+
+    mode = (data.get("mode") or "specified").strip()
+    random_targets: list[str] = []
+    if mode == "random":
+        try:
+            n_words = max(0, min(200, int(data.get("random_words") or 0)))
+            n_phrases = max(0, min(200, int(data.get("random_phrases") or 0)))
+        except (TypeError, ValueError):
+            return fail("随机抽取数量格式无效")
+        targets = _random_targets(n_words, n_phrases)
+        random_targets = list(targets)
+        if not targets:
+            return fail("待学里还没有可抽的单词或短语，先去标记几个", 400)
     if not targets:
-        selected = data.get("lists") or db.selected_lists()
-        targets = db.review_candidates(count)
-        if len(targets) < count:
-            exclude = targets
-            if reg.ranks or reg.lists:
-                targets.extend(reg.sample(count - len(targets), list_keys=selected, exclude=exclude))
-    if not targets:
-        selected = data.get("lists") or db.selected_lists()
-        if reg.ranks or reg.lists:
-            targets = reg.sample(count, list_keys=selected)
-        else:
-            return fail("还没有词表数据，请先运行 scripts/build_wordlists.py", 400)
-    if not targets:
-        return fail("抽不到目标词，请检查词表设置")
+        return fail("请先选择目标词或短语，或切换到「随机抽取」", 400)
 
     req = generator.GenerationRequest(
         targets=targets,
@@ -1188,7 +1313,8 @@ def api_generate():
         length=length,
         max_attempts=max_attempts,
         senses={lemma_mod.normalize(k): str(v).strip()[:200]
-                for k, v in raw_senses.items() if isinstance(k, str) and str(v).strip()},
+                for k, v in raw_senses.items()
+                if isinstance(k, str) and str(v).strip() and " " not in k.strip()},
     )
     try:
         result = generator.generate(req, llm_mod.make_client(cfg))
@@ -1215,6 +1341,7 @@ def api_generate():
         attempts=result.attempts,
         elapsed=round(result.elapsed, 1),
         error=result.error,
+        random_targets=random_targets,
     )
 
 

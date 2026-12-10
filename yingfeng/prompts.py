@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-PROMPT_VERSION = "v1.3"
+PROMPT_VERSION = "v1.5"
 
 #: 生成主模板。约束写得越具体，模型越不容易写成"词汇拼盘"。
 SYSTEM_GENERATION = """You are a careful English editor who writes graded reading passages \
@@ -23,10 +23,22 @@ def _target_block(targets: list[str]) -> str:
 
 
 def _target_details(targets: list[str], senses: dict[str, str]) -> str:
-    return "\n".join(
-        "- " + word + ("; intended meaning: " + senses[word] if senses.get(word) else "")
-        for word in targets
-    )
+    """逐个列出目标。短语要求原样；带 … 的是框架，… 处可填任意词。"""
+    lines = []
+    for target in targets:
+        t = target.strip()
+        if "…" in t or "..." in t:
+            lines.append(
+                "- " + t + " (framework: the words around the ellipsis must appear "
+                "exactly in this order; fill the ellipsis with natural words, "
+                "do not literally print the ellipsis)")
+        elif " " in t:
+            lines.append("- " + t +
+                         " (multi-word phrase: must appear exactly in this wording and word order)")
+        else:
+            hint = "; intended meaning: " + senses[target] if senses.get(target) else ""
+            lines.append("- " + target + hint)
+    return "\n".join(lines)
 
 
 def build_generation_prompt(
@@ -40,11 +52,14 @@ def build_generation_prompt(
     """第一次生成。"""
     user = f"""Write an English passage with these hard constraints.
 
-1. You MUST use every one of these words (inflected forms such as plural, -ed, -ing, \
-comparative are fine; you may NOT replace them with a synonym or a related word):
+1. You MUST use every one of these targets. A single word may take inflected forms \
+(plural, -ed, -ing, comparative are fine). A multi-word phrase must appear EXACTLY \
+as written, in that order. A target containing an ellipsis (…) is a FRAMEWORK: keep \
+the words around it in that exact order and put natural words where the ellipsis is \
+(never print "…" itself). You may NOT replace any target with a synonym or a related word:
 {_target_details(targets, senses or {})}
 
-2. Apart from those words, keep the vocabulary at CEFR {difficulty} or below. \
+2. Apart from those targets, keep the vocabulary at CEFR {difficulty} or below. \
 Avoid rare words, idioms and technical jargon.
 
 3. Length: about {length} words, in {paragraphs} paragraphs.
@@ -52,8 +67,9 @@ Avoid rare words, idioms and technical jargon.
 4. Topic: {topic}. There must be concrete people, a specific place and something \
 that actually happens. Real information, not vague musing.
 
-5. Each target word must appear at least once. Do not put two target words in the \
-same sentence unless it is truly natural.
+5. Each target (word or phrase) must appear at least once, and the phrase must be \
+used in a natural sentence of its own. Do not put two targets in the same sentence \
+unless it is truly natural.
 
 6. Never list the words, never bold or mark them, never explain them.
 
@@ -82,12 +98,14 @@ def build_rewrite_prompt(
     为什么是"重写全文"而不是"补几句"：局部插入经常造成语义割裂，
     而模型重写一整篇的成功率明显更高。
     """
-    user = f"""The previous version failed because these required words were missing:
+    user = f"""The previous version failed because these required targets were missing:
 {_target_block(missing)}
 
 Rewrite the passage completely (a NEW passage, not a patch), keeping all constraints:
 
-1. Use every one of these words in the stated intended meaning (inflected forms allowed, synonyms not allowed):
+1. Use every one of these targets (single words may be inflected; a multi-word phrase \
+must appear exactly as written, in that order; a framework with … keeps the words \
+around it in order and fills the gap with natural words; synonyms are not allowed):
 {_target_details(targets, senses or {})}
 
 2. Everything else stays at CEFR {difficulty} or below. No rare words, no jargon.

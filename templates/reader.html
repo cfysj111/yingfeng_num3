@@ -29,6 +29,12 @@
         <button class="btn sm" id="btnEdit">编辑文章</button>
         <button class="btn sm danger" id="btnDelete">删除</button>
       </div>
+      <div class="click-mode" id="clickModeWrap">
+        <span class="cm-label">单击：</span>
+        <button type="button" class="cm-btn on" id="cmSingle" aria-pressed="true">选一个</button>
+        <button type="button" class="cm-btn" id="cmMulti" aria-pressed="false">选多个</button>
+        <div class="cm-hint" id="clickModeHint"></div>
+      </div>
     </div>
 
     <article class="prose" id="articleBody"></article>
@@ -42,13 +48,15 @@
     <div class="tip">
       选中单词可以查词、标记生词或收藏；选中一整句可在「句子翻译 / 结构分析」之间切换，
       选中短语可在「短语含义 / 所在句子的结构分析」之间切换。结构分析会先写出整句，再按成分标上不同颜色。<br>
-      标记过的词会进复习队列。阅读中遇到一个词本身，不代表已经掌握。
+      选中的短语和句子同样可以「收藏」或「加入待学」，之后能让 AI 生成文章把它们写回来。<br>
+      标记过的词会进待学。阅读中遇到一个词本身，不代表已经掌握。
     </div>
   </div>
 </div>
 
-<!-- 选中后的浮动工具条 -->
+<!-- 选中后的浮动工具条 / 点中已选词时的二选一菜单 -->
 <div class="sel-bar" id="selBar"></div>
+<div class="word-menu" id="wordMenu"></div>
 
 <!-- 查词面板 -->
 <aside class="panel" id="lookupPanel">
@@ -93,43 +101,64 @@
 <!-- 生成文章 -->
 <div class="modal-mask" id="genMask">
   <div class="modal">
-    <h3>用生词生成一篇新文章</h3>
+    <h3>用待学内容生成一篇新文章</h3>
     <p class="desc">
-      会从「生词队列」里挑还没掌握的词，让模型写一篇新的文章带你在新语境里再遇到它们。
-      需要先在设置里填模型 API Key。
+      会从「待学」里挑还没掌握的单词、短语或句子，让模型写一篇新的文章，带你在新语境里再遇到它们。
+      短语会按原样写进文章。需要先在设置里填模型 API Key。
     </p>
     <div class="row">
-      <div class="field">
-        <label for="genCount">目标词数</label>
-      <input type="number" id="genCount" min="1" max="8" value="6">
-      </div>
       <div class="field">
         <label for="genLength">篇幅（词）</label>
         <input type="number" id="genLength" min="250" max="1000" value="400">
       </div>
-    </div>
-    <div class="field">
-      <label>从生词队列挑（点一下加入，再点移除）</label>
-      <div class="pick-list" id="genPickList"><span class="muted">正在读队列……</span></div>
-    </div>
-    <div class="field">
-      <label for="genTargets">目标词（也可以手打，每行一个或逗号分隔）</label>
-      <textarea id="genTargets" rows="2" placeholder="留空时优先从待复习队列选择"></textarea>
-    </div>
-    <div class="field">
-      <label>目标含义（可选，点选；可多选）</label>
-      <div class="sense-picker" id="genSensePicker">
-        <div class="hint">选了目标词后，这里会列出它在词表里的所有可能含义。</div>
+      <div class="field">
+        <label for="genTopic">题材</label>
+        <input type="text" id="genTopic" placeholder="比如：一座小城的雨天 / 复古游戏机的故事" value="a small everyday incident">
       </div>
-      <details class="sense-manual">
-        <summary>或者手动写「单词: 含义」</summary>
-        <textarea id="genSenses" rows="2" placeholder="determine: 查明、确定"></textarea>
-      </details>
     </div>
     <div class="field">
-      <label for="genTopic">题材</label>
-      <input type="text" id="genTopic" placeholder="比如：一座小城的雨天 / 复古游戏机的故事" value="a small everyday incident">
+      <label>生成方式</label>
+      <div class="gen-mode" id="genModeBox">
+        <label class="gm"><input type="radio" name="genMode" value="specified" checked> 指定目标（自己挑单词 / 短语）</label>
+        <label class="gm"><input type="radio" name="genMode" value="random"> 随机抽取（只填数量，从待学里抽）</label>
+      </div>
     </div>
+
+    <div id="genSpecified">
+      <div class="field">
+        <label>从待学挑（点一下加入，再点移除）</label>
+        <div class="pick-list" id="genPickList"><span class="muted">正在读待学……</span></div>
+      </div>
+      <div class="field">
+        <label for="genTargets">目标词或短语（也可以手打，每行一个或逗号分隔）</label>
+        <textarea id="genTargets" rows="2" placeholder="选几个就是几个；短语写整串，例如 put the bread；… 表示中间可填任意词"></textarea>
+      </div>
+      <div class="field">
+        <label>目标含义（可选，点选；可多选）</label>
+        <div class="sense-picker" id="genSensePicker">
+          <div class="hint">选了目标词后，这里会列出它在词表里的所有可能含义。</div>
+        </div>
+        <details class="sense-manual">
+          <summary>或者手动写「单词: 含义」</summary>
+          <textarea id="genSenses" rows="2" placeholder="determine: 查明、确定"></textarea>
+        </details>
+      </div>
+    </div>
+
+    <div id="genRandom" hidden>
+      <div class="row">
+        <div class="field">
+          <label for="genRandomWords">单词数</label>
+          <input type="number" id="genRandomWords" min="0" value="6">
+        </div>
+        <div class="field">
+          <label for="genRandomPhrases">短语数</label>
+          <input type="number" id="genRandomPhrases" min="0" value="0">
+        </div>
+      </div>
+      <p class="hint">只从「待学」里随机抽：单词来自待学单词，短语来自待学短语（不含整句）。抽到的内容会在生成后显示；待学里不够就按实际数量生成。</p>
+    </div>
+
     <div id="genResult" class="muted" style="font-size:12.5px;line-height:1.7"></div>
     <div class="modal-foot">
       <button class="btn" id="genCancel">取消</button>

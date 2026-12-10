@@ -115,8 +115,26 @@ CREATE TABLE IF NOT EXISTS favorites (
     sentence      TEXT NOT NULL DEFAULT '',
     article_id    INTEGER,
     article_title TEXT NOT NULL DEFAULT '',
+    kind          TEXT NOT NULL DEFAULT 'word',
+    note          TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL,
     UNIQUE(lemma, sentence)
+);
+
+-- 待学短语 / 句子（「待学」里除单词之外的内容）。
+-- 短语没有屈折变化和复习调度，只有「在待学里」和「学完移出」两种状态，
+-- 所以不复用 word_state 的状态机，单独一张表，互不干扰。
+CREATE TABLE IF NOT EXISTS phrases (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    norm          TEXT NOT NULL UNIQUE,
+    text          TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'phrase',
+    sentence      TEXT NOT NULL DEFAULT '',
+    article_id    INTEGER,
+    article_title TEXT NOT NULL DEFAULT '',
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
 );
 
 -- 单词库：已掌握词的唯一事实来源。
@@ -327,6 +345,7 @@ def init_db() -> None:
             "mark_events": {"revision_no": "INTEGER NOT NULL DEFAULT 1", "marked": "INTEGER NOT NULL DEFAULT 0"},
             "word_state": {"review_count": "INTEGER NOT NULL DEFAULT 0", "correct_streak": "INTEGER NOT NULL DEFAULT 0", "interval_days": "INTEGER NOT NULL DEFAULT 0", "last_review_at": "TEXT"},
             "article_revisions": {"annotations": "TEXT NOT NULL DEFAULT '[]'"},
+            "favorites": {"kind": "TEXT NOT NULL DEFAULT 'word'", "note": "TEXT NOT NULL DEFAULT ''"},
         }
         for table, columns in migrations.items():
             existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -471,11 +490,12 @@ def create_article(title: str, content: str, source: str = "paste",
 
 
 def delete_article(article_id: int) -> int:
-    """删除文章，同时清掉它的标注与收藏（事件日志保留，用于统计）。"""
+    """删除文章，同时清掉它的标注、收藏与待学短语（事件日志保留，用于统计）。"""
     conn = get_conn()
     try:
         conn.execute("DELETE FROM annotations WHERE article_id = ?", (article_id,))
         conn.execute("DELETE FROM favorites WHERE article_id = ?", (article_id,))
+        conn.execute("DELETE FROM phrases WHERE article_id = ?", (article_id,))
         conn.execute("UPDATE mark_events SET article_id=NULL WHERE article_id = ?", (article_id,))
         conn.execute("DELETE FROM article_revisions WHERE article_id = ?", (article_id,))
         cur = conn.execute("DELETE FROM articles WHERE id = ?", (article_id,))
@@ -905,14 +925,26 @@ def queue_lemmas() -> set[str]:
 # 收藏
 # ---------------------------------------------------------------------------
 def add_favorite(lemma: str, surface: str, sentence: str,
-                 article_id: Optional[int], article_title: str) -> None:
+                 article_id: Optional[int], article_title: str,
+                 kind: str = "word", note: str = "") -> None:
+    """写一条收藏。kind 取 word / phrase / sentence。
+
+    单词的 lemma 是词形还原结果；短语和句子传归一化后的原文（小写、空白压缩），
+    同一段文本在不同句子里可以各存一条（UNIQUE(lemma, sentence)）。
+    重复收藏同一处只更新备注与出处，不产生重复行。
+    """
     conn = get_conn()
     try:
         conn.execute(
             "INSERT INTO favorites (lemma, surface, sentence, article_id, article_title, "
-            "created_at) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(lemma, sentence) DO NOTHING",
-            (lemma, surface, sentence, article_id, article_title, now_iso()),
+            "kind, note, created_at) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(lemma, sentence) DO UPDATE SET surface=excluded.surface, "
+            "kind=excluded.kind, "
+            "note=CASE WHEN excluded.note != '' THEN excluded.note ELSE favorites.note END, "
+            "article_title=CASE WHEN excluded.article_title != '' THEN excluded.article_title "
+            "ELSE favorites.article_title END, "
+            "article_id=COALESCE(excluded.article_id, favorites.article_id)",
+            (lemma, surface, sentence, article_id, article_title, kind, note, now_iso()),
         )
         conn.commit()
     finally:
@@ -933,11 +965,92 @@ def remove_favorite(lemma: str, sentence: Optional[str] = None) -> int:
         conn.close()
 
 
+def remove_favorite_by_id(favorite_id: int) -> int:
+    """按 id 删除：短语和句子的 lemma 是整段文本，用 id 最不容易删错。"""
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM favorites WHERE id = ?", (int(favorite_id),))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def list_favorites() -> list[dict]:
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM favorites ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 待学短语 / 句子
+# ---------------------------------------------------------------------------
+def phrase_key(text: str) -> str:
+    """短语/句子的去重键：小写 + 空白压缩，保留词间空格。"""
+    return " ".join((text or "").strip().lower().split())
+
+
+def add_phrase(text: str, kind: str = "phrase", sentence: str = "",
+               article_id: Optional[int] = None, article_title: str = "",
+               note: str = "") -> dict:
+    """把短语/句子放进待学。同一段文本只保留一条，重复添加刷新出处与备注。"""
+    norm = phrase_key(text)
+    if not norm:
+        raise ValueError("缺少短语内容")
+    stamp = now_iso()
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO phrases (norm, text, kind, sentence, article_id, article_title, "
+            "note, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(norm) DO UPDATE SET text=excluded.text, kind=excluded.kind, "
+            "sentence=CASE WHEN excluded.sentence != '' THEN excluded.sentence "
+            "ELSE phrases.sentence END, "
+            "article_title=CASE WHEN excluded.article_title != '' THEN excluded.article_title "
+            "ELSE phrases.article_title END, "
+            "article_id=COALESCE(excluded.article_id, phrases.article_id), "
+            "note=CASE WHEN excluded.note != '' THEN excluded.note ELSE phrases.note END, "
+            "updated_at=excluded.updated_at",
+            (norm, (text or "").strip(), kind, sentence, article_id,
+             article_title, note, stamp, stamp),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM phrases WHERE norm = ?", (norm,)).fetchone()
+        return dict(row) if row else {}
+    finally:
+        conn.close()
+
+
+def remove_phrase(norm: str) -> int:
+    key = phrase_key(norm)
+    if not key:
+        return 0
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM phrases WHERE norm = ?", (key,))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def list_phrases() -> list[dict]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM phrases ORDER BY created_at DESC, id DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def phrase_keys() -> set[str]:
+    conn = get_conn()
+    try:
+        return {row["norm"] for row in conn.execute("SELECT norm FROM phrases")}
     finally:
         conn.close()
 
@@ -1032,7 +1145,7 @@ def selected_lists() -> list[str]:
 # 导出 / 导入
 # ---------------------------------------------------------------------------
 EXPORT_TABLES = ("articles", "article_revisions", "annotations", "mark_events", "word_state",
-                 "favorites", "mastered_words", "settings")
+                 "favorites", "phrases", "mastered_words", "settings")
 
 
 def export_all() -> dict:
@@ -1071,7 +1184,7 @@ def import_all(data: dict, merge: bool = True) -> dict:
                 if not isinstance(row, dict) or not set(row).issubset(allowed):
                     raise ValueError(f"备份中的 {table} 字段无效")
         if not merge:
-            for table in ("settings", "favorites", "mastered_words", "mark_events",
+            for table in ("settings", "favorites", "phrases", "mastered_words", "mark_events",
                           "annotations", "article_revisions", "articles", "word_state"):
                 conn.execute(f"DELETE FROM {table}")
         article_map: dict[int, int] = {}
@@ -1101,14 +1214,14 @@ def import_all(data: dict, merge: bool = True) -> dict:
             article_map[old_id] = int(cur.lastrowid if merge else row["id"])
             counts["articles"] = counts.get("articles", 0) + 1
 
-        for table in ("article_revisions", "annotations", "mark_events", "favorites",
+        for table in ("article_revisions", "annotations", "mark_events", "favorites", "phrases",
                       "mastered_words", "word_state", "settings"):
             inserted = 0
             for source_row in tables.get(table, []):
                 if not isinstance(source_row, dict):
                     raise ValueError(f"备份中的 {table} 记录格式错误")
                 values = dict(source_row)
-                if table in ("article_revisions", "annotations", "mark_events", "favorites"):
+                if table in ("article_revisions", "annotations", "mark_events", "favorites", "phrases"):
                     article_id = values.get("article_id")
                     if article_id is not None:
                         mapped = article_map.get(int(article_id))
@@ -1169,7 +1282,7 @@ def stats() -> dict:
     try:
         out = {}
         for table in ("articles", "annotations", "mark_events", "word_state",
-                      "favorites", "mastered_words"):
+                      "favorites", "phrases", "mastered_words"):
             row = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
             out[table] = int(row["n"]) if row else 0
         row = conn.execute(

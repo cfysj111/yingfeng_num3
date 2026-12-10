@@ -131,18 +131,18 @@
       : (state.total ? "共 " + state.total + " 个词" : "");
   }
 
-  /* 卡片上的三个操作。「已掌握」是一个集合，「生词队列」是另一套标注；
+  /* 卡片上的三个操作。「已掌握」是一个集合，「待学」是另一套标注；
      UI 上把两者合成互斥的三类，让按钮像看板一样能看出当前归属：
      已掌握 → 掌握；在队列且未掌握 → 标记；其余 → 未掌握。 */
   const ACTIONS = [
-    { key: "master", label: "掌握", hint: "记为已掌握，并移出生词队列" },
-    { key: "unmaster", label: "未掌握", hint: "取消已掌握（不影响生词队列）" },
-    { key: "mark", label: "标记", hint: "加入生词队列，并取消已掌握" }
+    { key: "master", label: "掌握", hint: "记为已掌握，并移出待学" },
+    { key: "unmaster", label: "未掌握", hint: "取消已掌握（不影响待学）" },
+    { key: "mark", label: "标记", hint: "加入待学，并取消已掌握" }
   ];
   const TOASTS = {
     master: "已移到「已掌握」",
     unmaster: "已移到「未掌握」",
-    mark: "已加入生词队列"
+    mark: "已加入待学"
   };
 
   function belongsToView(w, view) {
@@ -157,14 +157,14 @@
       YF.el("div", { class: "w", text: w.lemma })
     ]);
     if (w.mastered) head.appendChild(YF.el("span", { class: "chip", text: "已掌握" }));
-    if (w.queued) head.appendChild(YF.el("span", { class: "chip warn", text: "队列中" }));
+    if (w.queued) head.appendChild(YF.el("span", { class: "chip warn", text: "待学中" }));
     if (!w.in_range) head.appendChild(YF.el("span", { class: "chip plain", text: "范围外" }));
     node.appendChild(head);
 
     if (w.zh) node.appendChild(YF.el("div", { class: "zh", text: w.zh }));
     if (w.mastered) {
       const from = w.source === "article" ? "读完文章"
-        : (w.source === "queue" ? "队列已掌握"
+        : (w.source === "queue" ? "待学里已掌握"
           : (w.source === "wordbank" ? "单词库" : "手动"));
       node.appendChild(YF.el("div", {
         class: "meta",
@@ -174,7 +174,7 @@
 
     const foot = YF.el("div", { class: "foot" });
     foot.appendChild(YF.el("span", {
-      class: "wb-note", text: w.queued ? "已在生词队列" : ""
+      class: "wb-note", text: w.queued ? "已在待学" : ""
     }));
     const actions = YF.el("div", { class: "wb-actions" });
     const current = w.mastered ? "master" : (w.queued ? "mark" : "unmaster");

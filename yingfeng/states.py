@@ -13,7 +13,7 @@ from typing import Optional
 STATUSES = ["unseen", "unknown", "learning", "known", "mastered"]
 STATUS_LABELS = {
     "unseen": "未开始",
-    "unknown": "待学",
+    "unknown": "待复习",
     "learning": "巩固中",
     "known": "软掌握",
     "mastered": "当前掌握（可复查）",

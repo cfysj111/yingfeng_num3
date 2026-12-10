@@ -1,11 +1,11 @@
 {% extends "base.html" %}
-{% block title %}生词队列 · 迎风三号{% endblock %}
+{% block title %}待学 · 迎风三号{% endblock %}
 
 {% block main %}
 <div class="page-head">
   <div>
-    <h1>生词队列</h1>
-    <p>读完后取消标注记为软掌握；“移出队列”清除当前标注并取消复习，收藏与历史保留。</p>
+    <h1>待学</h1>
+    <p>单词按掌握程度分组；短语和句子不排复习时间，学完直接移出。读完后取消标注记为软掌握。</p>
   </div>
   <div class="muted" id="queueSummary"></div>
 </div>
@@ -13,9 +13,17 @@
 <div class="tabs" id="tabs"></div>
 <div class="word-grid" id="grid"></div>
 
+<div class="phrase-block" id="phraseBlock" hidden>
+  <div class="block-head">
+    <h2>短语 / 句子 <span class="muted" id="phraseCount"></span></h2>
+    <p class="muted">在文章里选中短语或句子 → 「加入待学」。生成文章时可以把它们当作目标，让模型原样写回去。</p>
+  </div>
+  <div class="word-grid" id="phraseGrid"></div>
+</div>
+
 <div class="empty" id="queueEmpty" hidden>
-  <strong>队列还是空的</strong>
-  去文章里选中一个不认识的词，点「标记生词」就行。
+  <strong>待学还是空的</strong>
+  去文章里选中一个不认识的词点「标记生词」，或选中短语、句子点「加入待学」。
 </div>
 {% endblock %}
 

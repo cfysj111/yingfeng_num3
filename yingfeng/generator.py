@@ -53,7 +53,8 @@ class GenerationRequest:
     senses: dict[str, str] = field(default_factory=dict)
 
     def normalized(self) -> "GenerationRequest":
-        self.targets = [t.strip().lower() for t in self.targets if t and t.strip()]
+        # 目标可以是单词，也可以是短语：只统一大小写与词间空白，不拆词。
+        self.targets = [" ".join(t.split()) for t in self.targets if t and t.strip()]
         return self
 
 

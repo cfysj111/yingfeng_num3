@@ -27,6 +27,66 @@ from . import tokenizer as tok_mod
 # 句末标点，用于估算平均句长
 _SENT_SPLIT = re.compile(r"[.!?]+")
 
+#: 短语匹配时的清理规则：只保留字母、数字、撇号和 …（框架占位符），其余当分隔符。
+_PHRASE_CLEAN_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff'…]+", re.IGNORECASE)
+
+#: 短语目标允许词间有不同数量的空白，统一压成单空格后再整串比对。
+def phrase_key(text: str) -> str:
+    """压成「小写 + 单词间单空格」，保留 … 占位符（否则框架会退化成普通短语）。"""
+    cleaned = _PHRASE_CLEAN_RE.sub(" ", (text or "").lower().replace("...", "…"))
+    return " ".join(cleaned.split())
+
+
+def is_phrase(target: str) -> bool:
+    """含空格或含 … 的目标准按短语处理（不做屈折/词族匹配）。"""
+    t = (target or "").strip()
+    return " " in t or "…" in t or "..." in t
+
+
+#: 省略号占位符。带它的目标是「框架」：前后词必须按序原样出现，中间允许任意词。
+WILDCARD = "…"
+
+
+def _target_parts(target: str) -> list[str]:
+    """把目标拆成词序列，… 单独作为一段保留下来。"""
+    out: list[str] = []
+    for raw in (target or "").lower().replace("...", " " + WILDCARD + " ").split():
+        if raw == WILDCARD:
+            out.append(WILDCARD)
+            continue
+        cleaned = _PHRASE_CLEAN_RE.sub(" ", raw).strip()
+        if cleaned:
+            out.extend(cleaned.split())
+    return out
+
+
+def _match_wildcard(parts: list[str], words: list[str]) -> tuple[bool, str]:
+    """框架匹配：… 可吃掉 0 个或多个任意词，其余词必须按序完全一致。
+
+    返回 (是否命中, 实际匹配到的原文片段)。用最短优先的回溯，
+    目标通常只有几个词，开销可以忽略。
+    """
+    n, m = len(parts), len(words)
+
+    def rec(pi: int, wi: int) -> Optional[int]:
+        if pi == n:
+            return wi
+        if parts[pi] == WILDCARD:
+            for k in range(wi, m + 1):
+                end = rec(pi + 1, k)
+                if end is not None:
+                    return end
+            return None
+        if wi < m and words[wi] == parts[pi]:
+            return rec(pi + 1, wi + 1)
+        return None
+
+    for start in range(m):
+        end = rec(0, start)
+        if end is not None:
+            return True, " ".join(words[start:end])
+    return False, ""
+
 #: 功能词白名单。词频表里偶尔缺 a/an/of 这类超高频词（因为列表按 lemma 合并），
 #: 如果直接按"查不到名次 = 超纲"处理，一篇好文章会被误杀。
 #: 宁可漏判超纲，也不能误杀——所以这里保守地放行功能词。
@@ -118,6 +178,8 @@ def check(article: str, targets: Iterable[str],
     tokens = tok_mod.tokenize(text)
     words = [t for t in tokens if t.is_word]
     word_count = len(words)
+    # 短语目标用"整串出现"判断：把全文压成小写单词序列，前后补空格避免半词误配
+    phrase_text = " " + phrase_key(text) + " "
 
     # lemma -> [(surface, index)]
     by_lemma: dict[str, list[tuple[str, int]]] = {}
@@ -136,6 +198,32 @@ def check(article: str, targets: Iterable[str],
     target_lemma_set = set()
     matches: list[TargetMatch] = []
     for target in raw_targets:
+        # 多词目标：要求短语原样出现（词序不变、允许标点隔开），
+        # 不参加屈折变化和词族匹配——换了搭配就不是同一个短语了。
+        if is_phrase(target):
+            key = phrase_key(target)
+            parts = _target_parts(target)
+            if WILDCARD in parts:
+                hit, surface = _match_wildcard(parts, phrase_text.strip().split())
+                mode = "phrase_wild" if hit else "none"
+                surfaces = [surface] if hit else []
+            else:
+                hit = bool(key) and (" " + key + " ") in phrase_text
+                mode = "phrase" if hit else "none"
+                surfaces = []
+            for part in parts:
+                if part != WILDCARD:
+                    target_lemma_set.add(part)
+                    target_lemma_set.add(lemma_mod.lemmatize(part))
+            matches.append(TargetMatch(
+                target=key or target.strip().lower(),
+                matched=hit,
+                mode=mode,
+                surfaces=surfaces,
+                first_index=None,
+            ))
+            continue
+
         t_norm = lemma_mod.normalize(target)
         t_lemma = lemma_mod.lemmatize(t_norm)
         target_lemma_set.add(t_lemma)
@@ -166,10 +254,11 @@ def check(article: str, targets: Iterable[str],
             first_index=first_idx,
         ))
 
-    missing = [m.target for m in matches if m.mode not in ("exact", "inflection")]
+    covered_modes = ("exact", "inflection", "phrase", "phrase_wild")
+    missing = [m.target for m in matches if m.mode not in covered_modes]
     total = max(1, len(matches))
     hit_rate = (total - len(missing)) / total
-    strict_matched = sum(1 for m in matches if m.mode in ("exact", "inflection"))
+    strict_matched = sum(1 for m in matches if m.mode in covered_modes)
     strict_hit_rate = strict_matched / total
     family_hits = [m.target for m in matches if m.mode == "family"]
 
@@ -204,7 +293,7 @@ def check(article: str, targets: Iterable[str],
 
     reasons: list[str] = []
     if missing:
-        reasons.append(f"缺 {len(missing)} 个目标词：{', '.join(missing)}")
+        reasons.append(f"缺 {len(missing)} 个目标（单词或短语）：{', '.join(missing)}")
     if hit_rate < cfg.min_hit_rate:
         reasons.append(f"命中率 {hit_rate:.0%} 低于 {cfg.min_hit_rate:.0%}")
     if rare_ratio > cfg.rare_limit:

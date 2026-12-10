@@ -1,5 +1,5 @@
 /* =========================================================================
-   生词队列：按状态分组查看、取消标注
+   待学：单词按状态分组 + 短语 / 句子列表
    ========================================================================= */
 (function () {
   "use strict";
@@ -7,7 +7,10 @@
   const YF = window.YF;
   const $ = function (id) { return document.getElementById(id); };
 
-  const state = { words: [], labels: {}, order: [], counts: {}, filter: "all", favorites: new Set() };
+  const state = {
+    words: [], phrases: [], labels: {}, order: [], counts: {},
+    filter: "all", favorites: new Set()
+  };
 
   async function init() {
     try {
@@ -16,6 +19,7 @@
         YF.api("/api/favorites").catch(function () { return { favorites: [] }; })
       ]);
       state.words = queue.words || [];
+      state.phrases = queue.phrases || [];
       state.labels = queue.labels || {};
       state.order = queue.order || [];
       state.counts = queue.counts || {};
@@ -30,7 +34,14 @@
   function renderTabs() {
     const tabs = $("tabs");
     YF.clear(tabs);
-    const items = [{ key: "all", label: "全部", n: state.words.length }];
+    // 没有单词时（只有短语/句子）不显示空的状态标签
+    tabs.hidden = !state.words.length;
+    if (!state.words.length) {
+      $("queueSummary").textContent = state.phrases.length
+        ? "共 " + state.phrases.length + " 条短语" : "";
+      return;
+    }
+    const items = [{ key: "all", label: "全部单词", n: state.words.length }];
     state.order.forEach(function (key) {
       if (!state.counts[key]) return;
       items.push({ key: key, label: state.labels[key] || key, n: state.counts[key] });
@@ -48,9 +59,10 @@
       tabs.appendChild(tab);
     });
 
-    $("queueSummary").textContent = state.words.length
-      ? "共 " + state.words.length + " 个词"
-      : "";
+    const parts = [];
+    if (state.words.length) parts.push(state.words.length + " 个词");
+    if (state.phrases.length) parts.push(state.phrases.length + " 条短语");
+    $("queueSummary").textContent = parts.length ? "共 " + parts.join(" · ") : "";
   }
 
   function render() {
@@ -60,10 +72,10 @@
       ? state.words
       : state.words.filter(function (w) { return w.status === state.filter; });
 
-    $("queueEmpty").hidden = list.length > 0;
-    if (!list.length) return;
-
     list.forEach(function (w) { grid.appendChild(card(w)); });
+    renderPhrases();
+
+    $("queueEmpty").hidden = !!(state.words.length || state.phrases.length);
   }
 
   function card(w) {
@@ -94,7 +106,7 @@
     const master = YF.el("button", { class: "good", text: "已掌握" });
     master.addEventListener("click", function () { masterWord(w, master); });
     foot.appendChild(master);
-    const remove = YF.el("button", { text: "移出队列" });
+    const remove = YF.el("button", { text: "移出待学" });
     remove.addEventListener("click", function () { unmark(w, remove); });
     foot.appendChild(remove);
     node.appendChild(foot);
@@ -102,6 +114,58 @@
     return node;
   }
 
+  /* ------------------------------------------------------------ 短语 / 句子 */
+  function renderPhrases() {
+    const block = $("phraseBlock");
+    const grid = $("phraseGrid");
+    if (!block || !grid) return;
+    YF.clear(grid);
+    block.hidden = !state.phrases.length;
+    $("phraseCount").textContent = state.phrases.length ? "· " + state.phrases.length : "";
+    state.phrases.forEach(function (p) { grid.appendChild(phraseCard(p)); });
+  }
+
+  function phraseCard(p) {
+    const isSentence = p.kind === "sentence";
+    const node = YF.el("div", { class: "word-card phrase-card" });
+
+    const head = YF.el("div", { class: "head" }, [
+      YF.el("div", { class: "w", text: p.text }),
+      YF.el("div", { class: "chip plain", text: isSentence ? "句子" : "短语" })
+    ]);
+    node.appendChild(head);
+
+    if (p.note) node.appendChild(YF.el("div", { class: "zh", text: p.note }));
+    if (!isSentence && p.sentence) {
+      node.appendChild(YF.el("div", { class: "sent", text: "“" + p.sentence + "”" }));
+    }
+
+    const foot = YF.el("div", { class: "foot" });
+    if (p.article_title) foot.appendChild(YF.el("span", { text: "出自《" + p.article_title + "》" }));
+    if (p.created_at) foot.appendChild(YF.el("span", { text: YF.fmtDate(p.created_at) }));
+    const done = YF.el("button", { class: "good", text: "学完了" });
+    done.addEventListener("click", function () { finishPhrase(p, done); });
+    foot.appendChild(done);
+    node.appendChild(foot);
+
+    return node;
+  }
+
+  async function finishPhrase(p, button) {
+    button.disabled = true;
+    try {
+      await YF.api("/api/phrases", {
+        method: "POST", body: { action: "remove", norm: p.norm }
+      });
+      YF.toast("已移出待学");
+      await init();
+    } catch (err) {
+      button.disabled = false;
+      YF.toast(err.message, true);
+    }
+  }
+
+  /* ------------------------------------------------------------ 单词操作 */
   async function masterWord(w, button) {
     button.disabled = true;
     try {
@@ -109,7 +173,7 @@
         method: "POST",
         body: { lemma: w.lemma }
       });
-      YF.toast("已记为掌握，移出生词队列");
+      YF.toast("已记为掌握，移出待学");
       await init();
     } catch (err) {
       button.disabled = false;
@@ -132,7 +196,7 @@
           sentence: w.last_sentence || ""
         }
       });
-      YF.toast("已移出队列");
+      YF.toast("已移出待学");
       await init();
     } catch (err) {
       button.disabled = false;
