@@ -61,11 +61,11 @@
     articleId: 0,
     rev: 1,
     strokes: [],      // { a: 字符偏移, i: span 序号, c: 颜色名, w: 粗细, pts: [[x,y,宽度?],…] }
-    weight: 2,        // 2 | 4（CSS 像素，笔画的基础宽度）
+    weight: 3.5,     // 2 小点 / 3.5 中点 / 5 大点（CSS 像素，笔画的基础宽度）
     color: "ink",     // 见 INK_COLORS
     vis: "dim",       // 阅读时笔迹怎么显示：dim 淡显 / show 常显 / hide 藏起来
     eraser: false,
-    eraserSize: "s",  // s 小 / l 大
+    eraserSize: "m",  // s 小点 / m 中点 / l 大点
     eraserR: 10,      // 橡皮圈半径（CSS 像素），按输入方式和大小现算
     erasing: null,    // 正在擦的这次手势：{ pid, before, last }
     tempErase: false, // 笔按住不放临时切成的橡皮，抬笔就退出
@@ -98,12 +98,15 @@
     watchStickyHead();
     placeInkTools();
     state.clickMode = lsGet(LS_MODE, "single") === "multi" ? "multi" : "single";
-    ink.weight = parseInt(lsGet(LS_INK_WEIGHT, "2"), 10) === 4 ? 4 : 2;
+    const savedW = parseFloat(lsGet(LS_INK_WEIGHT, "3.5"));
+    ink.weight = [2, 3.5, 5].indexOf(savedW) >= 0 ? savedW : 3.5;
     const savedColor = lsGet(LS_INK_COLOR, "ink");
     ink.color = INK_COLORS.indexOf(savedColor) >= 0 ? savedColor : "ink";
     const savedVis = lsGet(LS_INK_VIS, "dim");
     ink.vis = savedVis === "show" || savedVis === "hide" ? savedVis : "dim";
-    ink.eraserSize = lsGet(LS_INK_ESIZE, "s") === "l" ? "l" : "s";
+    const savedES = lsGet(LS_INK_ESIZE, "m");
+    ink.eraserSize = ["s", "m", "l"].indexOf(savedES) >= 0 ? savedES : "m";
+    ink.eraserR = inkEraserRadius("mouse");
     ink.penSeen = lsGet(LS_INK_PEN, "") === "1";
     inkSyncPen();
     inkRenderTools();
@@ -1327,9 +1330,9 @@ function inkCancelStroke() {
     return true;
   }
 
-  /* 橡皮圈的半径：按输入方式和「小 / 大」两档现算 */
+  /* 橡皮圈的半径：按输入方式和「小点 / 中点 / 大点」三档现算 */
   function inkEraserRadius(type) {
-    const base = ink.eraserSize === "l" ? 18 : 10;
+    const base = { s: 10, m: 14, l: 18 }[ink.eraserSize] || 14;
     return type === "touch" ? base + 5 : base;
   }
 
@@ -1500,16 +1503,33 @@ function inkCancelStroke() {
   }
 
   function inkRenderTools() {
-    const thin = $("inkThin");
-    if (!thin) return;
-    const penThin = !ink.eraser && ink.weight === 2;
-    const penThick = !ink.eraser && ink.weight === 4;
-    $("inkThin").classList.toggle("on", penThin);
-    $("inkThick").classList.toggle("on", penThick);
-    $("inkEraser").classList.toggle("on", ink.eraser);
-    $("inkThin").setAttribute("aria-pressed", String(penThin));
-    $("inkThick").setAttribute("aria-pressed", String(penThick));
-    $("inkEraser").setAttribute("aria-pressed", String(ink.eraser));
+    const penBtn = $("inkPen");
+    if (!penBtn) return;
+    const eraserBtn = $("inkEraser");
+    penBtn.classList.toggle("on", !ink.eraser);
+    eraserBtn.classList.toggle("on", ink.eraser);
+    penBtn.setAttribute("aria-pressed", String(!ink.eraser));
+    eraserBtn.setAttribute("aria-pressed", String(ink.eraser));
+
+    const weightGroup = $("inkWeightGroup");
+    const eraserGroup = $("inkEraserGroup");
+    if (weightGroup) weightGroup.hidden = ink.eraser;
+    if (eraserGroup) eraserGroup.hidden = !ink.eraser;
+    if (weightGroup) {
+      Array.prototype.forEach.call(weightGroup.querySelectorAll(".ink-dot"), function (btn) {
+        const w = parseFloat(btn.getAttribute("data-w"));
+        const on = Math.abs(w - ink.weight) < 0.01;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-pressed", String(on));
+      });
+    }
+    if (eraserGroup) {
+      Array.prototype.forEach.call(eraserGroup.querySelectorAll(".ink-dot"), function (btn) {
+        const on = btn.getAttribute("data-e") === ink.eraserSize;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-pressed", String(on));
+      });
+    }
     const sws = $("inkSwatches");
     if (sws && sws.children.length) {
       for (let i = 0; i < sws.children.length; i++) {
@@ -1521,13 +1541,6 @@ function inkCancelStroke() {
     }
     if (inkCanvas) inkCanvas.classList.toggle("eraser", ink.eraser);
     if (!ink.eraser) inkCursorHide();
-    const sizeBtn = $("inkEraserSize");
-    if (sizeBtn) {
-      sizeBtn.textContent = ink.eraserSize === "l" ? "大" : "小";
-      sizeBtn.classList.toggle("on", ink.eraserSize === "l");
-      sizeBtn.disabled = !ink.eraser;      // 不进橡皮时这个按钮没意义
-      sizeBtn.title = "橡皮圈大小（小 / 大）";
-    }
     $("inkUndo").disabled = !ink.actions.length;
     $("inkClear").disabled = !ink.strokes.length;
     inkApplyVis();
@@ -2331,17 +2344,41 @@ function inkCancelStroke() {
       inkCanvas.addEventListener("contextmenu", function (e) {
         if (ink.on) e.preventDefault();     // 长按别弹系统菜单
       });
-      $("inkThin").addEventListener("click", function () {
-        ink.weight = 2; ink.eraser = false; lsSet(LS_INK_WEIGHT, 2); inkRenderTools();
-      });
-      $("inkThick").addEventListener("click", function () {
-        ink.weight = 4; ink.eraser = false; lsSet(LS_INK_WEIGHT, 4); inkRenderTools();
+      $("inkPen").addEventListener("click", function () {
+        ink.eraser = false;
+        inkRenderTools();
       });
       $("inkEraser").addEventListener("click", function () {
         ink.eraser = !ink.eraser;
         inkRenderTools();
         YF.toast(ink.eraser ? "橡皮：跟着笔尖走的小圈，只擦它盖住的部分" : "回到写字");
       });
+      const weightGroup = $("inkWeightGroup");
+      if (weightGroup) {
+        weightGroup.addEventListener("click", function (e) {
+          const node = e.target.closest ? e.target.closest(".ink-dot") : null;
+          if (!node) return;
+          const w = parseFloat(node.getAttribute("data-w"));
+          if ([2, 3.5, 5].indexOf(w) < 0) return;
+          ink.weight = w;
+          ink.eraser = false;
+          lsSet(LS_INK_WEIGHT, w);
+          inkRenderTools();
+        });
+      }
+      const eraserGroup = $("inkEraserGroup");
+      if (eraserGroup) {
+        eraserGroup.addEventListener("click", function (e) {
+          const node = e.target.closest ? e.target.closest(".ink-dot") : null;
+          if (!node) return;
+          const es = node.getAttribute("data-e");
+          if (["s", "m", "l"].indexOf(es) < 0) return;
+          ink.eraserSize = es;
+          lsSet(LS_INK_ESIZE, es);
+          ink.eraserR = inkEraserRadius("mouse");
+          inkRenderTools();
+        });
+      }
       const sws = $("inkSwatches");
       if (sws) {
         sws.addEventListener("click", function (e) {
@@ -2361,12 +2398,6 @@ function inkCancelStroke() {
       });
       $("inkUndo").addEventListener("click", inkUndo);
       $("inkClear").addEventListener("click", inkClear);
-      $("inkEraserSize").addEventListener("click", function () {
-        ink.eraserSize = ink.eraserSize === "l" ? "s" : "l";
-        lsSet(LS_INK_ESIZE, ink.eraserSize);
-        ink.eraserR = inkEraserRadius("mouse");
-        inkRenderTools();
-      });
       // 切换深浅配色后笔迹颜色要跟着换，重画一次
       if (window.MutationObserver) {
         new MutationObserver(function () {

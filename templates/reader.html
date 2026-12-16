@@ -57,9 +57,24 @@
     </div>
 
     <div class="ink-tools" id="inkTools" hidden>
-      <button type="button" class="ink-btn on" id="inkThin" aria-pressed="true" title="细笔">细笔</button>
-      <button type="button" class="ink-btn" id="inkThick" aria-pressed="false" title="粗笔">粗笔</button>
-      <span class="ink-sep" aria-hidden="true"></span>
+      <div class="ink-row" role="toolbar" aria-label="笔和橡皮切换">
+        <button type="button" class="ink-tool on" id="inkPen" aria-pressed="true" title="笔">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        </button>
+        <button type="button" class="ink-tool" id="inkEraser" aria-pressed="false" title="橡皮">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 21l-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7"/><path d="M5 11l9 9"/></svg>
+        </button>
+      </div>
+      <div class="ink-size-group" id="inkWeightGroup" title="笔的粗细：小点 / 中点 / 大点">
+        <button type="button" class="ink-dot" data-w="2" aria-pressed="false" title="小点"><span class="d d-s"></span></button>
+        <button type="button" class="ink-dot on" data-w="3.5" aria-pressed="true" title="中点"><span class="d d-m"></span></button>
+        <button type="button" class="ink-dot" data-w="5" aria-pressed="false" title="大点"><span class="d d-l"></span></button>
+      </div>
+      <div class="ink-size-group" id="inkEraserGroup" hidden title="橡皮大小：小点 / 中点 / 大点">
+        <button type="button" class="ink-dot" data-e="s" aria-pressed="false" title="小点"><span class="d d-s"></span></button>
+        <button type="button" class="ink-dot" data-e="m" aria-pressed="false" title="中点"><span class="d d-m"></span></button>
+        <button type="button" class="ink-dot" data-e="l" aria-pressed="false" title="大点"><span class="d d-l"></span></button>
+      </div>
       <span class="ink-sws" id="inkSwatches">
         <button type="button" class="ink-sw on" data-c="ink" aria-pressed="true" aria-label="墨色" title="墨色"></button>
         <button type="button" class="ink-sw" data-c="rose" aria-pressed="false" aria-label="朱红" title="朱红"></button>
@@ -67,12 +82,10 @@
         <button type="button" class="ink-sw" data-c="gold" aria-pressed="false" aria-label="赭黄" title="赭黄"></button>
         <button type="button" class="ink-sw" data-c="violet" aria-pressed="false" aria-label="紫" title="紫"></button>
       </span>
-      <span class="ink-sep" aria-hidden="true"></span>
-      <button type="button" class="ink-btn" id="inkEraser" aria-pressed="false">橡皮</button>
-      <button type="button" class="ink-btn ink-size" id="inkEraserSize" title="橡皮大小">小</button>
-      <button type="button" class="ink-btn" id="inkUndo">撤销</button>
-      <button type="button" class="ink-btn" id="inkClear">清空</button>
-      <div class="ink-note" id="inkNote">笔迹盖在文字上，跟着文章一起滚动。</div>
+      <div class="ink-row ink-actions">
+        <button type="button" class="ink-btn" id="inkUndo">撤销</button>
+        <button type="button" class="ink-btn" id="inkClear">清空</button>
+      </div>
     </div>
     </div>
     <p class="ink-legacy" id="inkLegacy" hidden></p>
