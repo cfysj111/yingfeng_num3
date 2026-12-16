@@ -182,7 +182,12 @@
         <h2>账号</h2>
         <p>删除账号会永久删除当前账号的文章、标注、复习记录、收藏和设置。请先导出备份。</p>
       </div>
-      <label class="field"><span>当前密码</span><input id="deleteAccountPassword" type="password" autocomplete="current-password"></label>
+      {% if current_username %}<p class="settings-note">当前登录：{{ current_username }}</p>{% endif %}
+      <form action="{{ url_for('logout') }}" method="post" class="logout-form">
+        <input type="hidden" name="csrf" value="{{ auth_csrf }}">
+        <button type="submit" class="btn">退出登录</button>
+      </form>
+      <label class="field" style="margin-top:20px"><span>当前密码</span><input id="deleteAccountPassword" type="password" autocomplete="current-password"></label>
       <button class="btn danger" id="deleteAccount">永久删除账号</button>
     </section>
     {% endif %}

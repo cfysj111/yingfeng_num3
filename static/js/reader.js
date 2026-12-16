@@ -33,12 +33,54 @@
   const selBar = $("selBar");
   const wordMenu = $("wordMenu");
   const panel = $("lookupPanel");
+  const proseWrap = $("proseWrap");
+  const inkCanvas = $("inkCanvas");
+  const inkTools = $("inkTools");
+  const inkRail = $("inkRail");
+  const toolGroup = $("readerToolGroup");
+  const inkCtx = inkCanvas && inkCanvas.getContext ? inkCanvas.getContext("2d") : null;
 
   /* localStorage：上次文章、阅读位置、点选模式都只记在这台浏览器。
      线上是免登录共用一个库，写进服务端会串到别人那里。 */
   const LS_ARTICLE = "yf.lastArticleId";
   const LS_POS = "yf.readPos.";
   const LS_MODE = "yf.clickMode";
+  const LS_INK_WEIGHT = "yf.ink.weight";
+  const LS_INK_COLOR = "yf.ink.color";
+  const LS_INK_VIS = "yf.ink.vis";
+  const LS_INK_ESIZE = "yf.ink.esize";
+  const LS_INK_PEN = "yf.pen";            // 这台设备有笔，用过一次就记住（不放进 yf.ink. 的命名空间，免得被当成笔迹数据）
+
+  /* 手写状态。笔迹只存在这台浏览器里（线上是免登录共用一个库，
+     写进服务端会串到别人那里），键按「文章 + 版本」分开，
+     文章改版后旧笔迹不会盖到新文本上。 */
+  const INK_MAX_CHARS = 260000;
+  const INK_COLORS = ["ink", "rose", "blue", "gold", "violet"];
+  const ink = {
+    on: false,
+    articleId: 0,
+    rev: 1,
+    strokes: [],      // { a: 字符偏移, i: span 序号, c: 颜色名, w: 粗细, pts: [[x,y,宽度?],…] }
+    weight: 2,        // 2 | 4（CSS 像素，笔画的基础宽度）
+    color: "ink",     // 见 INK_COLORS
+    vis: "dim",       // 阅读时笔迹怎么显示：dim 淡显 / show 常显 / hide 藏起来
+    eraser: false,
+    eraserSize: "s",  // s 小 / l 大
+    eraserR: 10,      // 橡皮圈半径（CSS 像素），按输入方式和大小现算
+    erasing: null,    // 正在擦的这次手势：{ pid, before, last }
+    tempErase: false, // 笔按住不放临时切成的橡皮，抬笔就退出
+    tempEraseHinted: false,
+    longPress: null,  // 正在计时的那次长按：{ pid, x, y, timer }
+    palm: false,      // 这一串触摸是掌托，交给浏览器滚也挡掉
+    penSeen: false,   // 见过笔之后，手指只负责滚动
+    drawing: null,    // 正在写的这一笔
+    scroll: null,     // 手指手动滚动
+    actions: [],      // 撤销栈：add / restore 都算一步
+    dpr: 1,           // 画布的像素比，局部重绘按它换算
+    dirty: null,      // 待重画的矩形（脏区重绘，长文里省掉整张重绘）
+    drawQueued: false,
+    pointers: new Map()
+  };
   function lsGet(key, fallback) {
     try { const v = localStorage.getItem(key); return v === null ? fallback : v; }
     catch (err) { return fallback; }
@@ -53,7 +95,18 @@
   /* ------------------------------------------------------------ 启动 */
   async function init() {
     bindEvents();
+    watchStickyHead();
+    placeInkTools();
     state.clickMode = lsGet(LS_MODE, "single") === "multi" ? "multi" : "single";
+    ink.weight = parseInt(lsGet(LS_INK_WEIGHT, "2"), 10) === 4 ? 4 : 2;
+    const savedColor = lsGet(LS_INK_COLOR, "ink");
+    ink.color = INK_COLORS.indexOf(savedColor) >= 0 ? savedColor : "ink";
+    const savedVis = lsGet(LS_INK_VIS, "dim");
+    ink.vis = savedVis === "show" || savedVis === "hide" ? savedVis : "dim";
+    ink.eraserSize = lsGet(LS_INK_ESIZE, "s") === "l" ? "l" : "s";
+    ink.penSeen = lsGet(LS_INK_PEN, "") === "1";
+    inkSyncPen();
+    inkRenderTools();
     renderClickMode();
     setGenMode("specified");
     await Promise.all([loadArticles(), loadFavorites(), loadPhrases()]);
@@ -62,14 +115,52 @@
     openGenerateFromLink();
   }
 
+  /* 操作按钮和模式条滚到顶栏下面后加分隔线，和正文分开；
+     位置由 CSS 的 position: sticky 负责，这里只切换样式。 */
+  function watchStickyHead() {
+    const bar = $("readerSticky");
+    if (!bar) return;
+    const mark = function () {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue("--topbar-h");
+      const top = parseFloat(raw) || 56;
+      bar.classList.toggle("is-stuck", bar.getBoundingClientRect().top <= top + 1);
+    };
+    window.addEventListener("scroll", mark, { passive: true });
+    window.addEventListener("resize", mark);
+    mark();
+  }
+
+  /* 宽屏（≥1280px）把手写工具条搬进右侧第三栏的卡片；其余宽度留在顶部
+     整组里跟着一起吸顶。DOM 节点和 ID 都不动，只换父节点。 */
+  const WIDE_INK_RAIL = "(min-width: 1280px)";
+  function placeInkTools() {
+    if (!inkTools) return;
+    const wide = !!(window.matchMedia && window.matchMedia(WIDE_INK_RAIL).matches);
+    if (wide && inkRail) {
+      inkRail.appendChild(inkTools);
+      inkRail.hidden = inkTools.hidden;
+    } else {
+      if (toolGroup) toolGroup.appendChild(inkTools);
+      if (inkRail) inkRail.hidden = true;
+    }
+  }
+
   /* 切回阅读页时自动回到上次那篇、上次的位置。
-     文章已被删除或已标「读完了」→ 按约定回空状态。 */
+     上次那篇已读完或已被删 → 打开列表里第一篇未读；都没有就留空状态。
+     列表按 id 倒序，所以「第一篇未读」就是最近一篇没读完的。 */
   async function restoreLastArticle() {
     const id = parseInt(lsGet(LS_ARTICLE, "0"), 10);
-    if (!id) return;
-    const art = state.articles.find(function (a) { return a.id === id; });
-    if (!art || art.finished_at) { lsDel(LS_ARTICLE); return; }
-    try { await openArticle(id); } catch (err) { /* 打不开就留在空状态 */ }
+    if (id) {
+      const art = state.articles.find(function (a) { return a.id === id; });
+      if (art && !art.finished_at) {
+        try { await openArticle(id); return; } catch (err) { /* 打不开就继续找 */ }
+      }
+      lsDel(LS_ARTICLE);
+    }
+    const firstUnread = state.articles.find(function (a) { return !a.finished_at; });
+    if (firstUnread) {
+      try { await openArticle(firstUnread.id); } catch (err) { /* 读不到就留在空状态 */ }
+    }
   }
 
   /* /?words=bakery,comic 可以直接打开生成弹窗并带上目标词，
@@ -119,7 +210,8 @@
       const boot = await YF.api("/api/bootstrap");
       YF.setUser(boot.user_id, boot.legacy_owner_id);
       const stats = boot.stats || {};
-      $("railFoot").innerHTML =
+      const foot = $("railFoot");
+      if (foot) foot.innerHTML =
         "文章 " + (stats.articles || 0) + " · 已读 " + (stats.finished || 0) +
         "<br>标注 " + (stats.annotations || 0) + " · 收藏 " + (stats.favorites || 0) +
         (boot.has_wordlists ? "<br>词表 " + boot.pool_size + " 词可选" : "<br>尚未导入词表") +
@@ -151,6 +243,7 @@
   /* ------------------------------------------------------------ 打开文章 */
   async function openArticle(id) {
     try {
+      setInkMode(false);
       if (state.data) saveReadProgress(state.data.article.id, Math.round(window.scrollY));
       const data = await YF.api("/api/articles/" + id);
       state.data = data;
@@ -198,6 +291,7 @@
     renderProse(d.text, d.tokens, d.paragraphs);
     renderTargets(art.targets || [], art.meta && art.meta.target_senses, !!art.finished_at);
     applyClasses();
+    inkAttach(art);
   }
 
   /* 把 token 序列渲染成 <p>…<span class="w">word</span>…</p> */
@@ -487,22 +581,1001 @@
   }
 
   function renderClickMode() {
-    const on = state.clickMode === "multi";
-    $("cmSingle").classList.toggle("on", !on);
-    $("cmMulti").classList.toggle("on", on);
-    $("cmSingle").setAttribute("aria-pressed", String(!on));
-    $("cmMulti").setAttribute("aria-pressed", String(on));
-    $("clickModeHint").textContent = on
+    const multi = !ink.on && state.clickMode === "multi";
+    const single = !ink.on && state.clickMode === "single";
+    $("cmSingle").classList.toggle("on", single);
+    $("cmMulti").classList.toggle("on", multi);
+    $("cmInk").classList.toggle("on", ink.on);
+    $("cmSingle").setAttribute("aria-pressed", String(single));
+    $("cmMulti").setAttribute("aria-pressed", String(multi));
+    $("cmInk").setAttribute("aria-pressed", String(ink.on));
+    $("cmInk").textContent = ink.on ? "书写中" : "手写";
+    $("cmInkExit").hidden = !ink.on;
+    if (ink.on) {
+      $("clickModeHint").textContent = ink.eraser
+        ? "橡皮圈跟着笔尖/鼠标/手指走，只擦它盖住的那一小段。点「橡皮」再一下回到写字。"
+        : (ink.penSeen
+          ? "用笔写；手指上下滑动看下文，滚轮和触控板也照常滚。笔按住不放会临时变橡皮，抬笔回到写字。"
+          : "手指或鼠标按住拖动就是写字；有笔的设备会自动认笔，那时手指只负责滚动。想翻看下文先「退出书写」。");
+      return;
+    }
+    $("clickModeHint").textContent = multi
       ? "点词可累加；点已选中的词可「略去这个词」或「用 … 占位」；长按拖选仍可用。最终只拼点中的词，… 会在预览里合并。"
       : "点一个词只选这一个；长按拖选可选连续的一段。";
   }
 
   function setClickMode(mode) {
+    if (ink.on) setInkMode(false);
     if (state.clickMode === mode) return;
     state.clickMode = mode;
     lsSet(LS_MODE, mode);
     hideBar();
     window.getSelection().removeAllRanges();
+    renderClickMode();
+  }
+
+  /* ------------------------------------------------------------ 手写批注
+     笔迹层是 #proseWrap 里的一张 canvas，高度等于整篇文章，跟着文档一起
+     滚动，所以滚动不重画。每条笔画锚在落笔处最近的那个词上（data-a 字符
+     偏移 + 相对该词包围盒的像素偏移），换行、旋屏、改窗口宽度后按词的新
+     位置平移，笔画仍贴在原来的字旁边。
+     存储：localStorage 的 yf.ink.<文章 id>.<版本号>，不进服务器——线上是
+     免登录共用一个库，写进去会串到别人那里。 */
+
+  function inkKey() { return "yf.ink." + ink.articleId + "." + ink.rev; }
+
+  function inkRound(v) { return Math.round(v * 10) / 10; }
+
+  function inkAttach(article) {
+    if (!inkCanvas || !inkCtx) return;
+    ink.articleId = article ? article.id : 0;
+    ink.rev = article ? (article.revision_no || 1) : 1;
+    ink.erasing = null;
+    ink.dirty = null;
+    inkCursorHide();
+    inkLoad();
+    inkDrawAll();
+    inkApplyVis();
+    inkLegacyHint();
+  }
+
+  function inkLoad() {
+    ink.strokes = [];
+    ink.actions = [];
+    if (!ink.articleId) return;
+    let raw = null;
+    try { raw = localStorage.getItem(inkKey()); } catch (err) { return; }
+    if (!raw) return;
+    let data = null;
+    try { data = JSON.parse(raw); } catch (err) { return; }
+    if (!data || !Array.isArray(data.strokes)) return;
+    ink.strokes = data.strokes.filter(function (s) {
+      return s && Array.isArray(s.pts) && s.pts.length;
+    }).map(function (s) {
+      return {
+        a: parseInt(s.a, 10) || 0,
+        i: parseInt(s.i, 10) || 0,
+        c: INK_COLORS.indexOf(s.c) >= 0 ? s.c : "ink",   // 老笔迹没有 c，按墨色
+        w: parseInt(s.w, 10) === 4 ? 4 : 2,
+        pts: s.pts
+      };
+    });
+  }
+
+  function inkSave() {
+    if (!ink.articleId) return;
+    let trimmed = false;
+    try {
+      const width = proseWrap ? proseWrap.clientWidth : 0;
+      let raw = JSON.stringify({ v: 1, w: width, strokes: ink.strokes });
+      while (raw.length > INK_MAX_CHARS && ink.strokes.length) {
+        ink.strokes.shift();
+        trimmed = true;
+        raw = JSON.stringify({ v: 1, w: width, strokes: ink.strokes });
+      }
+      if (ink.strokes.length) localStorage.setItem(inkKey(), raw);
+      else localStorage.removeItem(inkKey());
+    } catch (err) {
+      YF.toast("这台浏览器存不下更多笔迹了", true);
+      return;
+    }
+    if (trimmed) YF.toast("笔迹太多，最早的几笔已不再保存", true);
+  }
+
+  function inkColorOf(name) {
+    const key = INK_COLORS.indexOf(name) >= 0 ? name : "ink";
+    const value = getComputedStyle(document.documentElement)
+      .getPropertyValue("--pen-" + key).trim();
+    return value || (key === "ink" ? "#2f3e35" : "#a8503f");
+  }
+
+  function inkSpans() { return articleBody.querySelectorAll("span.w"); }
+
+  function inkSpanMap() {
+    const map = new Map();
+    const spans = inkSpans();
+    for (let i = 0; i < spans.length; i++) map.set(spans[i].getAttribute("data-a"), spans[i]);
+    return map;
+  }
+
+  /* 落笔点最近的词。整篇没有可锚定的词时返回 null（纯文本文章）。 */
+  function inkAnchorAt(x, y) {
+    const spans = inkSpans();
+    let best = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < spans.length; i++) {
+      const r = spans[i].getBoundingClientRect();
+      if (!r.width && !r.height) continue;
+      const dx = x < r.left ? r.left - x : (x > r.right ? x - r.right : 0);
+      const dy = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+      const d = dx * dx + dy * dy;
+      if (d < bestDist) { bestDist = d; best = { span: spans[i], index: i }; }
+    }
+    return best;
+  }
+
+  function inkResize() {
+    if (!inkCanvas || !inkCtx || !proseWrap) return;
+    const w = proseWrap.clientWidth;
+    const h = proseWrap.clientHeight;
+    if (!w || !h) return;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 长文别把 canvas 撑爆：Safari 对单张画布的面积和单边长度都有上限
+    if (w * h * dpr * dpr > 8e6) dpr = Math.max(1, Math.sqrt(8e6 / (w * h)));
+    if (h * dpr > 16000) dpr = Math.max(0.5, 16000 / h);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (inkCanvas.width !== pw || inkCanvas.height !== ph) {
+      inkCanvas.width = pw;
+      inkCanvas.height = ph;
+    }
+    inkCanvas.style.width = w + "px";
+    inkCanvas.style.height = h + "px";
+    ink.dpr = dpr;
+    inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function inkToCanvas(span, dx, dy) {
+    const r = span.getBoundingClientRect();
+    const c = inkCanvas.getBoundingClientRect();
+    return { x: r.left + dx - c.left, y: r.top + dy - c.top };
+  }
+
+  /* -------------------------------------------------- 笔锋：每个采样点带自己的宽度
+     写汉字时速度变化很明显，把宽度写进点里，笔画就有起收笔的粗细变化。
+     宽度按 0.25px 归一档再连成一段一段画，比逐点描边省很多。
+     旧笔迹的点只有 [x,y]，直接退回笔画的基础宽度。 */
+  function inkPointW(pt, stroke) {
+    const w = pt && pt.length > 2 ? pt[2] : 0;
+    return w > 0 ? w : (stroke ? stroke.w : 2);
+  }
+
+  function inkPaintStroke(stroke, span, color) {
+    const pts = stroke.pts;
+    const first = inkToCanvas(span, pts[0][0], pts[0][1]);
+    inkCtx.strokeStyle = color;
+    inkCtx.fillStyle = color;
+    if (pts.length === 1) {
+      const w = inkPointW(pts[0], stroke);
+      inkCtx.lineWidth = w;
+      inkCtx.beginPath();
+      inkCtx.arc(first.x, first.y, w / 2, 0, Math.PI * 2);
+      inkCtx.fill();
+      return;
+    }
+    let prev = first;
+    let runW = 0;
+    let open = false;
+    for (let i = 1; i < pts.length; i++) {
+      const p = inkToCanvas(span, pts[i][0], pts[i][1]);
+      const w = Math.max(0.6, Math.round(inkPointW(pts[i], stroke) * 4) / 4);
+      if (!open || w !== runW) {
+        if (open) inkCtx.stroke();
+        inkCtx.lineWidth = w;
+        inkCtx.beginPath();
+        inkCtx.moveTo(prev.x, prev.y);
+        runW = w;
+        open = true;
+      }
+      inkCtx.lineTo(p.x, p.y);
+      prev = p;
+    }
+    if (open) inkCtx.stroke();
+  }
+
+  /* 一条笔画在画布坐标里的包围盒（脏区重绘用它判断要不要重画） */
+  function inkStrokeBox(stroke, span, out) {
+    const r = span.getBoundingClientRect();
+    const c = inkCanvas.getBoundingClientRect();
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < stroke.pts.length; i++) {
+      const px = r.left + stroke.pts[i][0] - c.left;
+      const py = r.top + stroke.pts[i][1] - c.top;
+      if (px < x0) x0 = px;
+      if (px > x1) x1 = px;
+      if (py < y0) y0 = py;
+      if (py > y1) y1 = py;
+    }
+    const pad = Math.max(4, (stroke.w || 2) * 1.6);
+    out[0] = x0 - pad; out[1] = y0 - pad; out[2] = x1 + pad; out[3] = y1 + pad;
+    return out;
+  }
+
+  function inkDrawAll() {
+    if (!inkCanvas || !inkCtx) return;
+    ink.dirty = null;
+    inkResize();
+    inkCtx.clearRect(0, 0, inkCanvas.clientWidth, inkCanvas.clientHeight);
+    if (!ink.strokes.length) return;
+    const palette = {};   // 每画一遍只读一次 CSS 变量
+    inkCtx.save();
+    inkCtx.lineCap = "round";
+    inkCtx.lineJoin = "round";
+    const map = inkSpanMap();
+    const spans = inkSpans();
+    ink.strokes.forEach(function (s) {
+      const span = map.get(String(s.a)) || spans[s.i];
+      if (!span) return;   // 词在改版后不存在了，这一笔先不画
+      const name = INK_COLORS.indexOf(s.c) >= 0 ? s.c : "ink";
+      if (!palette[name]) palette[name] = inkColorOf(name);
+      inkPaintStroke(s, span, palette[name]);
+    });
+    inkCtx.restore();
+  }
+
+  /* 只重画一块区域：擦除时用，长文里上千条笔迹也不用整张重画 */
+  function inkDrawRegion(rect) {
+    if (!inkCanvas || !inkCtx) return;
+    const pw = inkCanvas.width, ph = inkCanvas.height;
+    inkResize();
+    if (inkCanvas.width !== pw || inkCanvas.height !== ph) { inkDrawAll(); return; }
+    const x0 = Math.max(0, rect[0]);
+    const y0 = Math.max(0, rect[1]);
+    const x1 = Math.min(inkCanvas.clientWidth, rect[2]);
+    const y1 = Math.min(inkCanvas.clientHeight, rect[3]);
+    if (x1 <= x0 || y1 <= y0) return;
+    const ctx = inkCtx;
+    ctx.save();
+    ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.beginPath();
+    ctx.rect(x0, y0, x1 - x0, y1 - y0);
+    ctx.clip();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    const map = inkSpanMap();
+    const spans = inkSpans();
+    const box = [0, 0, 0, 0];
+    const palette = {};
+    for (let i = 0; i < ink.strokes.length; i++) {
+      const s = ink.strokes[i];
+      const span = map.get(String(s.a)) || spans[s.i];
+      if (!span) continue;
+      inkStrokeBox(s, span, box);
+      if (box[2] < x0 || box[0] > x1 || box[3] < y0 || box[1] > y1) continue;
+      const name = INK_COLORS.indexOf(s.c) >= 0 ? s.c : "ink";
+      if (!palette[name]) palette[name] = inkColorOf(name);
+      inkPaintStroke(s, span, palette[name]);
+    }
+    ctx.restore();
+  }
+
+  function inkDirtyAdd(x0, y0, x1, y1) {
+    const d = ink.dirty;
+    if (!d) { ink.dirty = [x0, y0, x1, y1]; return; }
+    if (x0 < d[0]) d[0] = x0;
+    if (y0 < d[1]) d[1] = y0;
+    if (x1 > d[2]) d[2] = x1;
+    if (y1 > d[3]) d[3] = y1;
+  }
+
+  /* 屏幕上的一块圆区域 → 画布坐标的矩形，记进脏区 */
+  function inkDirtyCircle(clientX, clientY, r) {
+    if (!inkCanvas) return;
+    const c = inkCanvas.getBoundingClientRect();
+    inkDirtyAdd(clientX - c.left - r, clientY - c.top - r,
+                clientX - c.left + r, clientY - c.top + r);
+    inkQueueDraw();
+  }
+
+  function inkQueueDraw() {
+    if (ink.drawQueued) return;
+    ink.drawQueued = true;
+    window.requestAnimationFrame(function () {
+      ink.drawQueued = false;
+      const d = ink.dirty;
+      ink.dirty = null;
+      if (!d) return;
+      inkDrawRegion(d);
+    });
+  }
+
+  function inkStartScroll(e) {
+    ink.scroll = { pid: e.pointerId, y: e.clientY, top: window.scrollY };
+    try { inkCanvas.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+  }
+
+function inkCancelStroke() {
+    if (!ink.drawing) return;
+    ink.drawing = null;
+    inkDrawAll();   // 撤掉画了一半的那条
+  }
+
+  /* 橡皮的圆圈：只是一个跟着走的 DOM 小圈，不画进 canvas，
+     所以撤销、重画、换主题都不会把它留在纸上。 */
+  let inkCursorEl = null;
+  function inkCursorNode() {
+    if (!inkCursorEl) {
+      inkCursorEl = document.createElement("div");
+      inkCursorEl.className = "ink-cursor";
+      document.body.appendChild(inkCursorEl);
+    }
+    return inkCursorEl;
+  }
+  function inkCursorShow(x, y) {
+    const node = inkCursorNode();
+    const size = ink.eraserR * 2;
+    node.style.width = size + "px";
+    node.style.height = size + "px";
+    node.style.left = x + "px";
+    node.style.top = y + "px";
+    node.style.display = "block";
+  }
+  function inkCursorHide() {
+    if (inkCursorEl) inkCursorEl.style.display = "none";
+  }
+
+  /* ------------------------------------------------ 有笔：笔写字、手指滚动
+     一支笔的「存在」记在本机，用过一次之后下次进来不用先用笔点一下；
+     认出笔以后手指交给浏览器自己滚（有惯性），我们只挡掌托。 */
+  function inkSyncPen() {
+    if (inkCanvas) inkCanvas.classList.toggle("pen", !!ink.penSeen);
+  }
+
+  function inkRememberPen() {
+    if (ink.penSeen) return;
+    ink.penSeen = true;
+    lsSet(LS_INK_PEN, 1);
+    inkSyncPen();
+    renderClickMode();
+    YF.toast("已认出笔：笔写字，手指负责滚动");
+  }
+
+  /* 掌托：Touch 的 radiusX / radiusY 是接触面积，压手掌明显大于指腹 */
+  function inkPalmTouch(t) {
+    if (!t) return false;
+    return Math.max(t.radiusX || 0, t.radiusY || 0) > 24;
+  }
+
+  /* ------------------------------------------------ 笔按住不放 = 临时橡皮
+     按住约 0.42 秒、手指/笔几乎没动，就把这次手势改成橡皮：撤掉刚画出的
+     那一小段、亮出橡皮圈，接下来的移动都是擦；抬笔回到原来的笔或橡皮。 */
+  const LONG_PRESS_MS = 420;
+
+  function inkLongPressCancel() {
+    if (ink.longPress && ink.longPress.timer) window.clearTimeout(ink.longPress.timer);
+    ink.longPress = null;
+  }
+
+  function inkLongPressStart(e) {
+    inkLongPressCancel();
+    if (ink.eraser || e.pointerType !== "pen") return;   // 本来就是橡皮，不用切
+    ink.longPress = {
+      pid: e.pointerId, x: e.clientX, y: e.clientY,
+      timer: window.setTimeout(inkLongPressFire, LONG_PRESS_MS)
+    };
+  }
+
+  function inkLongPressFire() {
+    const lp = ink.longPress;
+    if (!lp) return;
+    lp.timer = 0;
+    ink.longPress = null;
+    inkCancelStroke();                     // 按住那段已经画出去了，撤掉
+    const radius = inkEraserRadius("pen");
+    ink.eraserR = radius;
+    ink.tempErase = true;
+    ink.erasing = { pid: lp.pid, before: ink.strokes.slice(), last: { x: lp.x, y: lp.y }, temp: true };
+    if (inkCanvas) inkCanvas.classList.add("eraser");    // 藏起系统光标，只看圈
+    inkCursorShow(lp.x, lp.y);
+    inkEraseAt(lp.x, lp.y, radius);
+    if (!ink.tempEraseHinted) {
+      ink.tempEraseHinted = true;
+      YF.toast("按住不放就是橡皮，抬笔回到写字");
+    }
+  }
+
+  function inkTempEraseEnd() {
+    if (!ink.tempErase) return;
+    ink.tempErase = false;
+    if (inkCanvas) inkCanvas.classList.toggle("eraser", ink.eraser);
+    inkCursorHide();
+  }
+
+  function inkDown(e) {
+    if (!ink.on || !inkCtx || !state.data) return;
+    ink.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (e.pointerType === "pen") inkRememberPen();
+
+    // 掌托：什么都不做，也别让浏览器把它当成滚动的起点
+    if (e.pointerType === "touch" && (e.width > 24 || e.height > 24)) { inkLongPressCancel(); return; }
+    // 有笔：手指整串交给浏览器原生滚动（有惯性），不写字也不用脚本挡
+    if (ink.penSeen && e.pointerType === "touch") { inkLongPressCancel(); return; }
+    // 没笔：两指滚，一根手指写字
+    if (!ink.penSeen && e.pointerType === "touch" && ink.pointers.size > 1) {
+      inkLongPressCancel();
+      inkCancelStroke();
+      inkCursorHide();
+      inkStartScroll(e);
+      return;
+    }
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+
+    e.preventDefault();
+    try { inkCanvas.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+
+    if (ink.eraser) {
+      const radius = inkEraserRadius(e.pointerType);
+      ink.eraserR = radius;
+      // 记下这次拖动前的样子，撤销就是把整笔/整段放回去
+      ink.erasing = { pid: e.pointerId, before: ink.strokes.slice(), last: { x: e.clientX, y: e.clientY } };
+      inkCursorShow(e.clientX, e.clientY);
+      inkEraseAt(e.clientX, e.clientY, radius);
+      return;
+    }
+
+    const anchor = inkAnchorAt(e.clientX, e.clientY);
+    if (!anchor) { YF.toast("这篇文章没有可锚定的词，写不了", true); return; }
+    const r = anchor.span.getBoundingClientRect();
+    const c = inkCanvas.getBoundingClientRect();
+    const px = e.clientX - c.left;
+    const py = e.clientY - c.top;
+    // 起笔比基础宽度细一点，落笔才有笔尖感
+    const w0 = inkRound(ink.weight * (e.pointerType === "pen" && e.pressure > 0 && e.pressure !== 0.5
+      ? 0.35 + 0.9 * e.pressure : 0.72));
+    const stroke = {
+      a: parseInt(anchor.span.getAttribute("data-a"), 10) || 0,
+      i: anchor.index,
+      c: ink.color,
+      w: ink.weight,
+      pts: [[inkRound(e.clientX - r.left), inkRound(e.clientY - r.top), w0]]
+    };
+    ink.drawing = {
+      stroke: stroke, span: anchor.span, pid: e.pointerId,
+      last: { x: px, y: py, t: e.timeStamp }, lastW: w0
+    };
+    inkLongPressStart(e);      // 笔按着不动一会儿会临时变橡皮
+
+    inkCtx.save();
+    inkCtx.fillStyle = inkColorOf(ink.color);
+    inkCtx.beginPath();
+    inkCtx.arc(px, py, w0 / 2, 0, Math.PI * 2);
+    inkCtx.fill();
+    inkCtx.restore();
+  }
+
+  /* 这一点的宽度：有压感用压感，没有就按速度——写得快细、写得慢粗 */
+  function inkWidthAt(e, dist, dt) {
+    const base = ink.weight;
+    if (e.pointerType === "pen" && e.pressure > 0 && Math.abs(e.pressure - 0.5) > 0.02) {
+      return inkRound(Math.max(0.8, base * (0.35 + 0.95 * e.pressure)));
+    }
+    const speed = dt > 0 ? dist / dt : 0;           // px / ms
+    const f = 1.12 - Math.min(0.5, speed * 0.32);
+    return inkRound(Math.max(0.8, base * f));
+  }
+
+  function inkMove(e) {
+    if (!ink.on) return;
+    if (ink.scroll && ink.scroll.pid === e.pointerId) {
+      e.preventDefault();
+      window.scrollTo(0, ink.scroll.top - (e.clientY - ink.scroll.y));
+      return;
+    }
+    // 长按的意思是不动：一动就说明是在写，不再往橡皮上切
+    const lp = ink.longPress;
+    if (lp && lp.pid === e.pointerId &&
+        Math.abs(e.clientX - lp.x) + Math.abs(e.clientY - lp.y) > 8) {
+      inkLongPressCancel();
+    }
+    // 橡皮圈跟着指针走：悬着的笔、鼠标、按下去的手指都算
+    if (ink.eraser || ink.tempErase) inkCursorShow(e.clientX, e.clientY);
+
+    const er = ink.erasing;
+    if (er && er.pid === e.pointerId) {
+      e.preventDefault();
+      inkCursorShow(e.clientX, e.clientY);
+      // 走得太快就沿着路径补着擦，免得圈盖过的地方反被跳过
+      const last = er.last || { x: e.clientX, y: e.clientY };
+      const dx = e.clientX - last.x;
+      const dy = e.clientY - last.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < 2) return;
+      const step = Math.max(2, ink.eraserR * 0.7);
+      const n = Math.min(60, Math.ceil(dist / step));
+      for (let i = 1; i <= n; i++) {
+        inkEraseAt(last.x + (dx * i) / n, last.y + (dy * i) / n, ink.eraserR);
+      }
+      er.last = { x: e.clientX, y: e.clientY };
+      return;
+    }
+
+    const d = ink.drawing;
+    if (!d || d.pid !== e.pointerId) return;
+    e.preventDefault();
+    const c = inkCanvas.getBoundingClientRect();
+    const x = e.clientX - c.left;
+    const y = e.clientY - c.top;
+    if (Math.abs(x - d.last.x) + Math.abs(y - d.last.y) < 1.2) return;
+
+    const dist = Math.sqrt(Math.pow(x - d.last.x, 2) + Math.pow(y - d.last.y, 2));
+    const w = inkWidthAt(e, dist, e.timeStamp - (d.last.t || e.timeStamp));
+
+    inkCtx.save();
+    inkCtx.strokeStyle = inkColorOf(d.stroke.c);
+    inkCtx.lineCap = "round";
+    inkCtx.lineJoin = "round";
+    inkCtx.lineWidth = w;
+    inkCtx.beginPath();
+    inkCtx.moveTo(d.last.x, d.last.y);
+    inkCtx.lineTo(x, y);
+    inkCtx.stroke();
+    inkCtx.restore();
+
+    d.last = { x: x, y: y, t: e.timeStamp };
+    d.lastW = w;
+    const r = d.span.getBoundingClientRect();
+    d.stroke.pts.push([inkRound(e.clientX - r.left), inkRound(e.clientY - r.top), w]);
+  }
+
+  function inkUp(e) {
+    ink.pointers.delete(e.pointerId);
+    inkLongPressCancel();
+    if (e.pointerType === "touch") inkCursorHide();   // 手指抬起来就别留一个圈在那儿
+    if (ink.scroll && ink.scroll.pid === e.pointerId) { ink.scroll = null; return; }
+    const er = ink.erasing;
+    if (er && er.pid === e.pointerId) {
+      ink.erasing = null;
+      inkTempEraseEnd();                             // 临时橡皮到此结束，回到原来的笔
+      if (inkSameStrokes(er.before, ink.strokes)) return;
+      inkRemember({ type: "restore", strokes: er.before, count: ink.strokes.length });
+      inkSave();
+      inkRenderTools();
+      return;
+    }
+    inkTempEraseEnd();
+    const d = ink.drawing;
+    if (!d || d.pid !== e.pointerId) return;
+    ink.drawing = null;
+    inkStraighten(d.stroke, e.shiftKey);
+    ink.strokes.push(d.stroke);
+    inkRemember({ type: "add" });
+    if (ink.strokes.length > 4000) ink.strokes.splice(0, ink.strokes.length - 4000);
+    inkSave();
+    inkRenderTools();
+  }
+
+  function inkRemember(action) {
+    ink.actions.push(action);
+    if (ink.actions.length > 200) ink.actions.splice(0, ink.actions.length - 200);
+  }
+
+  /* 橡皮只擦圆圈盖住的那一小段：把一条笔画按「段」切开，
+     圈外剩下的部分留成新的短笔画。返回该点在 [0,1] 上没被圆盖住的区间。 */
+  function inkKeepIntervals(ax, ay, bx, by, cx, cy, r) {
+    const dx = bx - ax, dy = by - ay;
+    const fx = ax - cx, fy = ay - cy;
+    const rr = r * r;
+    const a = dx * dx + dy * dy;
+    const c0 = fx * fx + fy * fy - rr;
+    if (a < 1e-6) return c0 > 0 ? [[0, 1]] : [];      // 原地一个点
+    const b = 2 * (fx * dx + fy * dy);
+    const disc = b * b - 4 * a * c0;
+    if (disc <= 0) return c0 > 0 ? [[0, 1]] : [];     // 整段在外 / 整段在内
+    const sq = Math.sqrt(disc);
+    let t1 = (-b - sq) / (2 * a);
+    let t2 = (-b + sq) / (2 * a);
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    const lo = Math.max(t1, 0);
+    const hi = Math.min(t2, 1);
+    if (lo >= hi) return [[0, 1]];                    // 圆没碰到这一段
+    const out = [];
+    if (lo > 0) out.push([0, lo]);
+    if (hi < 1) out.push([hi, 1]);
+    return out;
+  }
+
+  /* 把一条笔画按圆的位置切成若干段。返回点数组的列表（每段至少两个点）。 */
+  function inkSplitStroke(pts, cx, cy, r) {
+    if (pts.length === 1) {
+      const d = Math.sqrt(Math.pow(pts[0][0] - cx, 2) + Math.pow(pts[0][1] - cy, 2));
+      return d > r ? [[pts[0][0], pts[0][1]]] : [];
+    }
+    const runs = [];
+    let cur = null;
+    function push(x, y) {
+      if (!cur) { cur = [[x, y]]; runs.push(cur); return; }
+      const last = cur[cur.length - 1];
+      if (Math.abs(last[0] - x) > 0.05 || Math.abs(last[1] - y) > 0.05) cur.push([x, y]);
+    }
+    function cut() { cur = null; }
+    for (let i = 0; i < pts.length - 1; i++) {
+      const A = pts[i], B = pts[i + 1];
+      const keep = inkKeepIntervals(A[0], A[1], B[0], B[1], cx, cy, r);
+      if (!keep.length) { cut(); continue; }
+      for (let k = 0; k < keep.length; k++) {
+        const t0 = keep[k][0], t1 = keep[k][1];
+        if (t0 > 0) cut();                             // 这一段是从圈里开始的 → 断开
+        push(A[0] + (B[0] - A[0]) * t0, A[1] + (B[1] - A[1]) * t0);
+        push(A[0] + (B[0] - A[0]) * t1, A[1] + (B[1] - A[1]) * t1);
+        if (t1 < 1) cut();                             // 圈把这一段截断了 → 断开
+      }
+    }
+    const out = [];
+    for (let i = 0; i < runs.length; i++) {
+      if (runs[i].length >= 2) {
+        const seg = [];
+        for (let j = 0; j < runs[i].length; j++) {
+          seg.push([inkRound(runs[i][j][0]), inkRound(runs[i][j][1])]);
+        }
+        out.push(seg);
+      }
+    }
+    return out;
+  }
+
+  /* 擦一次：圆心 (x,y)，半径 r。返回值表示有没有擦掉东西。
+     改动只发生在圆圈里，所以擦完只重画这一小块（长文里省掉整张重绘）。 */
+  function inkEraseAt(x, y, r) {
+    if (!ink.strokes.length) return false;
+    r = r || ink.eraserR;
+    const map = inkSpanMap();
+    const spans = inkSpans();
+    let touched = false;
+    // 从后往前改，索引不会错乱
+    for (let k = ink.strokes.length - 1; k >= 0; k--) {
+      const s = ink.strokes[k];
+      const span = map.get(String(s.a)) || spans[s.i];
+      if (!span) continue;
+      const rect = span.getBoundingClientRect();
+      const relX = x - rect.left;
+      const relY = y - rect.top;
+      // 先按包围盒粗筛，离得远就不做数学
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let j = 0; j < s.pts.length; j++) {
+        if (s.pts[j][0] < minX) minX = s.pts[j][0];
+        if (s.pts[j][0] > maxX) maxX = s.pts[j][0];
+        if (s.pts[j][1] < minY) minY = s.pts[j][1];
+        if (s.pts[j][1] > maxY) maxY = s.pts[j][1];
+      }
+      if (relX < minX - r || relX > maxX + r || relY < minY - r || relY > maxY + r) continue;
+
+      const pieces = inkSplitStroke(s.pts, relX, relY, r);
+      if (pieces.length === 1 && pieces[0].length === s.pts.length) continue;   // 没变
+      touched = true;
+      const rebuilt = pieces.map(function (p) {
+        return { a: s.a, i: s.i, c: s.c || "ink", w: s.w, pts: p };
+      });
+      ink.strokes.splice(k, 1);
+      if (rebuilt.length) ink.strokes.splice.apply(ink.strokes, [k, 0].concat(rebuilt));
+    }
+    if (touched) {
+      inkDirtyCircle(x, y, r + 6);
+      return true;
+    }
+    return false;
+  }
+
+  function inkSameStrokes(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function inkUndo() {
+    const last = ink.actions.pop();
+    if (!last) { YF.toast("没有可撤销的笔迹"); return; }
+    if (last.type === "restore") {
+      // 橡皮那一步：整份数组换回擦之前的样子（含被切开的笔画）
+      ink.strokes = (last.strokes || []).slice();
+    } else if (last.type === "erase-one") {
+      ink.strokes.splice(Math.min(last.index, ink.strokes.length), 0, last.stroke);
+    } else {
+      ink.strokes.pop();
+    }
+    inkDrawAll();
+    inkSave();
+    inkRenderTools();
+  }
+
+  /* -------------------------------------------------- 划线自动拉直
+     歪一条下划线很常见。长、扁、还基本是直的一笔，抬手时收成两点直线；
+     按住 Shift 画的一笔一律当直线。圈圈（首尾靠得近）和写字的短笔不动。 */
+  function inkStraighten(stroke, force) {
+    const pts = stroke.pts;
+    if (pts.length < 4) return false;
+    const a = pts[0], b = pts[pts.length - 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const d = Math.sqrt(dx * dx + dy * dy);
+    if (d < (force ? 12 : 40)) return false;
+    let len = 0;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let dev = 0;
+    for (let i = 0; i < pts.length; i++) {
+      if (i) len += Math.sqrt(Math.pow(pts[i][0] - pts[i - 1][0], 2) + Math.pow(pts[i][1] - pts[i - 1][1], 2));
+      if (pts[i][0] < minX) minX = pts[i][0];
+      if (pts[i][0] > maxX) maxX = pts[i][0];
+      if (pts[i][1] < minY) minY = pts[i][1];
+      if (pts[i][1] > maxY) maxY = pts[i][1];
+      // 到首尾连线的距离
+      const cross = Math.abs((pts[i][0] - a[0]) * dy - (pts[i][1] - a[1]) * dx) / d;
+      if (cross > dev) dev = cross;
+    }
+    if (!force) {
+      const wBox = maxX - minX;
+      if (wBox < 40) return false;
+      if ((maxY - minY) > wBox * 0.22) return false;   // 不够扁，可能是字
+      if (len / d > 1.5) return false;                  // 弯成弧了，别动
+      if (dev > 10) return false;
+    }
+    const wA = pts[0].length > 2 ? pts[0][2] : 0;
+    const wB = pts[pts.length - 1].length > 2 ? pts[pts.length - 1][2] : 0;
+    stroke.pts = [
+      [inkRound(a[0]), inkRound(a[1]), wA || stroke.w],
+      [inkRound(b[0]), inkRound(b[1]), wB || stroke.w]
+    ];
+    return true;
+  }
+
+  /* 橡皮圈的半径：按输入方式和「小 / 大」两档现算 */
+  function inkEraserRadius(type) {
+    const base = ink.eraserSize === "l" ? 18 : 10;
+    return type === "touch" ? base + 5 : base;
+  }
+
+  /* 阅读时笔迹的显示程度：淡显 / 常显 / 隐藏。写字时永远是全不透明。 */
+  function inkApplyVis() {
+    if (!inkCanvas) return;
+    let op = 1;
+    if (!ink.on) op = ink.vis === "hide" ? 0 : (ink.vis === "show" ? 1 : 0.55);
+    inkCanvas.style.opacity = String(op);
+    inkCanvas.classList.toggle("ink-off", !ink.on && ink.vis === "hide");
+    const btn = $("inkVis");
+    if (btn) {
+      btn.textContent = ink.vis === "hide" ? "笔迹：藏" : (ink.vis === "show" ? "笔迹：显" : "笔迹：淡");
+      btn.classList.toggle("on", ink.vis !== "dim");
+      btn.title = "阅读时笔迹显示程度：淡显 / 常显 / 隐藏（点一下切下一个）";
+    }
+  }
+
+  function inkCycleVis() {
+    ink.vis = ink.vis === "dim" ? "show" : (ink.vis === "show" ? "hide" : "dim");
+    lsSet(LS_INK_VIS, ink.vis);
+    inkApplyVis();
+    YF.toast(ink.vis === "dim" ? "笔迹淡显" : (ink.vis === "show" ? "笔迹常显" : "笔迹已隐藏，但都还存着"));
+  }
+
+  /* 这一篇还有没有「改版前」写的笔迹：它们留在旧版本的键下，这里看不到 */
+  function inkLegacyHint() {
+    const el = $("inkLegacy");
+    if (!el) return;
+    let n = 0;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || key.indexOf("yf.ink.") !== 0) continue;
+        const rest = key.slice(7);
+        const dot = rest.lastIndexOf(".");
+        if (dot <= 0) continue;
+        const id = parseInt(rest.slice(0, dot), 10);
+        const rev = parseInt(rest.slice(dot + 1), 10);
+        if (!isFinite(id) || !isFinite(rev)) continue;
+        if (id !== ink.articleId || rev === ink.rev) continue;
+        const data = JSON.parse(localStorage.getItem(key) || "null");
+        if (!data || !Array.isArray(data.strokes) || !data.strokes.length) continue;
+        n++;
+      }
+    } catch (err) { n = 0; }
+    if (n > 0) {
+      el.textContent = "这篇还有 " + n + " 份改版前写的笔迹，留在旧文本的位置上，这里看不到（没有丢）。";
+      el.hidden = false;
+    } else {
+      el.textContent = "";
+      el.hidden = true;
+    }
+  }
+
+  /* -------------------------------------------------- 存成图片
+     浏览器没有把 DOM 直接转成图片的接口，这里用 SVG 的 foreignObject 把正文
+     包起来画进 canvas，再把笔迹那层按同样的尺寸盖上去。
+     正文的样式逐节点拷真实计算值，所以不依赖样式表能不能读、也不怕深色主题。 */
+  const INK_EXPORT_PROPS = [
+    "font-family", "font-size", "font-weight", "font-style", "font-variant",
+    "line-height", "letter-spacing", "word-spacing", "text-align", "color",
+    "margin", "padding", "text-indent", "display", "white-space", "text-decoration",
+    "text-decoration-color", "text-underline-offset", "background", "border-radius"
+  ];
+
+  function inkCopyStyle(src, dst) {
+    const cs = getComputedStyle(src);
+    let list = "";
+    for (let i = 0; i < INK_EXPORT_PROPS.length; i++) {
+      const p = INK_EXPORT_PROPS[i];
+      const v = cs.getPropertyValue(p);
+      if (v) list += p + ":" + v + ";";
+    }
+    dst.setAttribute("style", list);
+  }
+
+  async function inkExportPng() {
+    if (!state.data || !articleBody || !proseWrap) { YF.toast("先打开一篇文章", true); return; }
+    const w = Math.round(proseWrap.clientWidth);
+    const h = Math.round(Math.max(articleBody.offsetHeight, inkCanvas ? inkCanvas.clientHeight : 0));
+    if (!w || !h) { YF.toast("正文还没渲染好，等一下再存", true); return; }
+
+    try {
+      const PAD = 28;      // 左右留白，免得行末的字贴着边
+      const PAD_Y = 20;
+      const clone = articleBody.cloneNode(true);
+      clone.removeAttribute("id");
+      const srcList = [articleBody].concat(Array.prototype.slice.call(articleBody.querySelectorAll("p, span.w")));
+      const dstList = [clone].concat(Array.prototype.slice.call(clone.querySelectorAll("p, span.w")));
+      for (let i = 0; i < srcList.length && i < dstList.length; i++) inkCopyStyle(srcList[i], dstList[i]);
+
+      const body = new XMLSerializer().serializeToString(clone);
+      const svgW = w + PAD * 2;
+      const svgH = h + PAD_Y * 2;
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' + svgW + '" height="' + svgH + '">' +
+        '<foreignObject x="0" y="0" width="' + svgW + '" height="' + svgH + '">' +
+        '<div xmlns="http://www.w3.org/1999/xhtml" style="margin:0;padding:' + PAD_Y + 'px ' + PAD + 'px;width:' + w + 'px;box-sizing:content-box">' +
+        body + "</div></foreignObject></svg>";
+      const url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+      const img = new Image();
+      await new Promise(function (resolve, reject) {
+        img.onload = resolve;
+        img.onerror = function () { reject(new Error("图片渲染失败")); };
+        img.src = url;
+      });
+
+      const title = (state.data.article.title || "").trim();
+      // 正文里本来就带着标题时不再画一遍，免得出现两行一样的标题
+      const firstEl = articleBody.firstElementChild;
+      const firstText = ((firstEl && (firstEl.innerText || firstEl.textContent)) || "").trim().slice(0, 80);
+      const titleTail = title.split("·").pop().trim();
+      const needTitle = title && !(titleTail && firstText.indexOf(titleTail) >= 0);
+      const titleH = needTitle ? 52 : 0;
+      const totalH = svgH + titleH;
+      let scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      if (svgW * totalH * scale * scale > 25e6) scale = Math.max(1, Math.sqrt(25e6 / (svgW * totalH)));
+      const cv = document.createElement("canvas");
+      cv.width = Math.round(svgW * scale);
+      cv.height = Math.round(totalH * scale);
+      const ctx = cv.getContext("2d");
+      const root = getComputedStyle(document.documentElement);
+      const pageColor = root.getPropertyValue("--page").trim() || "#faf8f3";
+      const inkColor = root.getPropertyValue("--ink").trim() || "#222";
+      ctx.fillStyle = pageColor;
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      if (needTitle) {
+        const serif = getComputedStyle(articleBody).fontFamily || "Georgia, serif";
+        ctx.fillStyle = inkColor;
+        ctx.font = "600 " + Math.round(23 * scale) + "px " + serif;
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(title, PAD * scale, (PAD_Y + 30) * scale);
+      }
+      ctx.drawImage(img, 0, (titleH) * scale, svgW * scale, svgH * scale);
+      if (inkCanvas && inkCanvas.width) {
+        ctx.drawImage(inkCanvas, PAD * scale, (titleH + PAD_Y) * scale, w * scale, h * scale);
+      }
+
+      const blob = await new Promise(function (resolve) { cv.toBlob(resolve, "image/png"); });
+      if (!blob) throw new Error("导出失败");
+      const safeTitle = (title || "文章").replace(/[\\/:*?"<>|\s]+/g, "").slice(0, 40);
+      const d = new Date();
+      const stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "迎风三号-" + safeTitle + "-" + stamp + ".png";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(link.href); }, 4000);
+      YF.toast("已存成图片（" + cv.width + "×" + cv.height + "）");
+    } catch (err) {
+      YF.toast("存图没成功：" + (err && err.message ? err.message : "浏览器不支持"), true);
+    }
+  }
+
+  function inkClear() {
+    if (!ink.strokes.length) { YF.toast("这一篇还没有笔迹"); return; }
+    if (!window.confirm("清空本篇的全部手写笔迹？点「撤销」还能找回来。")) return;
+    const before = ink.strokes.slice();
+    ink.strokes = [];
+    inkRemember({ type: "restore", strokes: before, count: 0 });
+    inkDrawAll();
+    inkSave();
+    inkRenderTools();
+    YF.toast("已清空，点「撤销」可以恢复");
+  }
+
+  function inkRenderTools() {
+    const thin = $("inkThin");
+    if (!thin) return;
+    const penThin = !ink.eraser && ink.weight === 2;
+    const penThick = !ink.eraser && ink.weight === 4;
+    $("inkThin").classList.toggle("on", penThin);
+    $("inkThick").classList.toggle("on", penThick);
+    $("inkEraser").classList.toggle("on", ink.eraser);
+    $("inkThin").setAttribute("aria-pressed", String(penThin));
+    $("inkThick").setAttribute("aria-pressed", String(penThick));
+    $("inkEraser").setAttribute("aria-pressed", String(ink.eraser));
+    const sws = $("inkSwatches");
+    if (sws && sws.children.length) {
+      for (let i = 0; i < sws.children.length; i++) {
+        const node = sws.children[i];
+        const isOn = node.getAttribute("data-c") === ink.color;
+        node.classList.toggle("on", isOn);
+        node.setAttribute("aria-pressed", String(isOn));
+      }
+    }
+    if (inkCanvas) inkCanvas.classList.toggle("eraser", ink.eraser);
+    if (!ink.eraser) inkCursorHide();
+    const sizeBtn = $("inkEraserSize");
+    if (sizeBtn) {
+      sizeBtn.textContent = ink.eraserSize === "l" ? "大" : "小";
+      sizeBtn.classList.toggle("on", ink.eraserSize === "l");
+      sizeBtn.disabled = !ink.eraser;      // 不进橡皮时这个按钮没意义
+      sizeBtn.title = "橡皮圈大小（小 / 大）";
+    }
+    $("inkUndo").disabled = !ink.actions.length;
+    $("inkClear").disabled = !ink.strokes.length;
+    inkApplyVis();
+    inkFitTools();
+    renderClickMode();   // 橡皮开着时提示文案跟着换
+  }
+
+  /* 工具条在顶部整组或右栏卡片里，不占正文底部空间，不需要按高度让位。 */
+  function inkFitTools() {
+    if (proseWrap) proseWrap.style.paddingBottom = "";
+    if (document.body) document.body.style.removeProperty("--ink-bar-h");
+  }
+
+  function setInkMode(on) {
+    if (!inkCanvas || !inkCtx) return;
+    on = !!on;
+    if (on && !inkSpans().length) {
+      YF.toast("这篇文章没有分词，笔迹没法定位", true);
+      return;
+    }
+    if (ink.on === on) { renderClickMode(); return; }
+    ink.on = on;
+    inkCancelStroke();
+    inkLongPressCancel();
+    ink.erasing = null;
+    inkTempEraseEnd();
+    inkCursorHide();
+    ink.scroll = null;
+    ink.pointers.clear();
+    hideBar();
+    try { window.getSelection().removeAllRanges(); } catch (err) { /* 忽略 */ }
+    inkCanvas.classList.toggle("on", on);
+    inkSyncPen();
+    if (proseWrap) proseWrap.classList.toggle("ink-on", on);
+    if (document.body) document.body.classList.toggle("ink-mode", on);   // 手机上把提示抬高
+    if (inkTools) inkTools.hidden = !on;
+    placeInkTools();
+    if (on) {
+      inkDrawAll();
+      inkRenderTools();
+      YF.toast(ink.penSeen ? "书写中：用笔写，手指负责滚动；笔按住不放＝临时橡皮" : "书写中：手指或鼠标按住拖动就是写字");
+    } else {
+      inkSave();
+      if (proseWrap) proseWrap.style.paddingBottom = "";
+      if (document.body) document.body.style.removeProperty("--ink-bar-h");
+      inkLegacyHint();
+    }
+    inkApplyVis();
     renderClickMode();
   }
 
@@ -1127,6 +2200,7 @@
   /* ------------------------------------------------------------ 事件 */
   function bindEvents() {
     document.addEventListener("mouseup", function (e) {
+      if (ink.on) return;
       if (selBar.contains(e.target) || panel.contains(e.target) ||
           wordMenu.contains(e.target)) return;
       setTimeout(function () {
@@ -1142,6 +2216,7 @@
       }, 0);
     });
     document.addEventListener("mousedown", function (e) {
+      if (ink.on) return;
       if (selBar.contains(e.target) || wordMenu.contains(e.target)) return;
       state.tapSpan = null;
       if (!articleBody.contains(e.target)) hideBar();
@@ -1152,6 +2227,7 @@
        也不派发 mouseup，所以点了没反应；桌面端单击同样受益。
        多词模式下单击改为累加 / 弹二选一菜单。 */
     articleBody.addEventListener("click", function (e) {
+      if (ink.on) return;
       const sel = window.getSelection();
       const span = e.target && e.target.closest ? e.target.closest("span.w") : null;
       if (state.clickMode === "multi") {
@@ -1196,6 +2272,7 @@
       const afterTouch = function () {
         clearTimeout(selTimer);
         selTimer = setTimeout(function () {
+          if (ink.on) return;
           if (state.tapSpan) return;   // 点按已处理，别覆盖
           onSelectionChange();
         }, 180);
@@ -1204,13 +2281,99 @@
       document.addEventListener("selectionchange", afterTouch);
     }
 
-    window.addEventListener("resize", hideBar);
+    let inkResizeTimer = null;
+    window.addEventListener("resize", function () {
+      hideBar();
+      clearTimeout(inkResizeTimer);
+      inkResizeTimer = setTimeout(function () {
+        inkDrawAll();       // 重排后笔迹按词的新位置重画
+        placeInkTools();    // 跨断点时把工具条在顶部整组和右栏之间搬移
+        inkFitTools();      // 工具条折行数变了，正文让位跟着变
+      }, 160);
+    });
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") { hideBar(); panel.classList.remove("show"); }
+      if (e.key !== "Escape") return;
+      if (ink.on) { setInkMode(false); return; }
+      hideBar();
+      panel.classList.remove("show");
     });
 
     $("cmSingle").addEventListener("click", function () { setClickMode("single"); });
     $("cmMulti").addEventListener("click", function () { setClickMode("multi"); });
+    if ($("inkVis")) $("inkVis").addEventListener("click", inkCycleVis);
+    if ($("inkExport")) $("inkExport").addEventListener("click", inkExportPng);
+
+    if (inkCanvas) {
+      $("cmInk").addEventListener("click", function () { setInkMode(!ink.on); });
+      $("cmInkExit").addEventListener("click", function () { setInkMode(false); });
+      inkCanvas.addEventListener("pointerdown", inkDown);
+      inkCanvas.addEventListener("pointermove", inkMove);
+      inkCanvas.addEventListener("pointerup", inkUp);
+      inkCanvas.addEventListener("pointercancel", inkUp);
+      // 阅读模式下也能认出笔：认过一次就记在本机，下次进书写不用再点一下
+      document.addEventListener("pointerdown", function (e) {
+        if (e.pointerType === "pen") inkRememberPen();
+      }, true);
+      document.addEventListener("pointermove", function (e) {
+        if (!ink.penSeen && e.pointerType === "pen") inkRememberPen();   // iPad 的笔悬停也算
+      }, true);
+      // 有笔时手指滚动交给浏览器（有惯性），这里只挡掌托别让页面跳
+      inkCanvas.addEventListener("touchstart", function (e) {
+        if (!ink.on || !ink.penSeen) { ink.palm = false; return; }
+        ink.palm = inkPalmTouch(e.touches && e.touches[0]);
+        if (ink.palm) e.preventDefault();
+      }, { passive: false });
+      inkCanvas.addEventListener("touchmove", function (e) {
+        if (ink.palm) e.preventDefault();
+      }, { passive: false });
+      inkCanvas.addEventListener("touchend", function () { ink.palm = false; });
+      inkCanvas.addEventListener("touchcancel", function () { ink.palm = false; });
+      inkCanvas.addEventListener("contextmenu", function (e) {
+        if (ink.on) e.preventDefault();     // 长按别弹系统菜单
+      });
+      $("inkThin").addEventListener("click", function () {
+        ink.weight = 2; ink.eraser = false; lsSet(LS_INK_WEIGHT, 2); inkRenderTools();
+      });
+      $("inkThick").addEventListener("click", function () {
+        ink.weight = 4; ink.eraser = false; lsSet(LS_INK_WEIGHT, 4); inkRenderTools();
+      });
+      $("inkEraser").addEventListener("click", function () {
+        ink.eraser = !ink.eraser;
+        inkRenderTools();
+        YF.toast(ink.eraser ? "橡皮：跟着笔尖走的小圈，只擦它盖住的部分" : "回到写字");
+      });
+      const sws = $("inkSwatches");
+      if (sws) {
+        sws.addEventListener("click", function (e) {
+          const node = e.target.closest ? e.target.closest(".ink-sw") : null;
+          if (!node) return;
+          const name = node.getAttribute("data-c");
+          if (INK_COLORS.indexOf(name) < 0) return;
+          ink.color = name;
+          ink.eraser = false;
+          lsSet(LS_INK_COLOR, name);
+          inkRenderTools();
+        });
+      }
+      // 笔悬在纸面上（iPad 的 Pencil）也要能看见橡皮圈在哪
+      inkCanvas.addEventListener("pointerleave", function () {
+        if (!ink.erasing) inkCursorHide();
+      });
+      $("inkUndo").addEventListener("click", inkUndo);
+      $("inkClear").addEventListener("click", inkClear);
+      $("inkEraserSize").addEventListener("click", function () {
+        ink.eraserSize = ink.eraserSize === "l" ? "s" : "l";
+        lsSet(LS_INK_ESIZE, ink.eraserSize);
+        ink.eraserR = inkEraserRadius("mouse");
+        inkRenderTools();
+      });
+      // 切换深浅配色后笔迹颜色要跟着换，重画一次
+      if (window.MutationObserver) {
+        new MutationObserver(function () {
+          if (ink.strokes.length) inkDrawAll();
+        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+      }
+    }
     Array.prototype.forEach.call(
       document.querySelectorAll('input[name="genMode"]'), function (radio) {
         radio.addEventListener("change", function () { setGenMode(radio.value); });

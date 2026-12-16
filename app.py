@@ -64,7 +64,7 @@ SAMPLE_PATH = os.path.join(BASE_DIR, "data", "sample_article.txt")
 
 # 改代码后记得改这个标记：页面和启动横幅都会显示它，
 # 用来判断浏览器连上的是不是最新代码（而不是一个旧的后台进程）。
-APP_BUILD = "v2.4 · 2026-12-10"
+APP_BUILD = "v2.6 · 2026-12-13"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -444,18 +444,35 @@ def state_after(event_action: str, lemma: str, **kw) -> Optional[dict]:
 # 页面
 # ---------------------------------------------------------------------------
 @app.route("/")
+def page_home():
+    """封面：四个入口。旧的 /?words=a,b 深链仍可直接落到阅读页。"""
+    words = (request.args.get("words") or "").strip()
+    if words:
+        return redirect(url_for("page_reader", words=words))
+    return render_template("home.html", active="")
+
+
+@app.route("/read")
 def page_reader():
     return render_template("reader.html", active="reader")
 
 
+@app.route("/words")
+def page_words():
+    """单词：待学单词 + 单词库，两个分栏共用一页。"""
+    return render_template("words.html", active="words")
+
+
 @app.route("/queue")
 def page_queue():
-    return render_template("queue.html", active="queue")
+    """旧地址保留，跳到单词页的待学分栏。"""
+    return redirect(url_for("page_words", pane="queue"))
 
 
 @app.route("/wordbank")
 def page_wordbank():
-    return render_template("wordbank.html", active="wordbank")
+    """旧地址保留，跳到单词页的单词库分栏。"""
+    return redirect(url_for("page_words", pane="wordbank"))
 
 
 @app.route("/favorites")

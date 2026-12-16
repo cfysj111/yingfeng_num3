@@ -1,21 +1,32 @@
 {% extends "base.html" %}
 {% block title %}阅读 · 迎风三号{% endblock %}
 
-{% block rail %}
-<div class="rail-tools">
-  <button class="btn sm" id="btnPaste">粘贴文章</button>
-  <button class="btn sm ghost" id="btnSample">示例</button>
-  <button class="btn sm ghost" id="btnGenerate">生成</button>
-</div>
-<div class="article-list" id="articleList"></div>
-{% endblock %}
-
 {% block main %}
-<div class="reader" id="readerWrap">
+<div class="page-head">
+  <div>
+    <h1>阅读</h1>
+    <p>左栏挑文章，右栏读。选中单词查词、标记；选中整句看翻译和结构；也可以直接手写批注。</p>
+  </div>
+</div>
+
+<div class="split">
+  <aside class="split-side">
+    <div class="side-title">文章</div>
+    <div class="rail-tools">
+      <button class="btn sm" id="btnPaste">粘贴文章</button>
+      <button class="btn sm ghost" id="btnSample">示例</button>
+      <button class="btn sm ghost" id="btnGenerate">生成</button>
+    </div>
+    <div class="article-list" id="articleList"></div>
+    <div class="side-foot" id="railFoot"></div>
+  </aside>
+
+  <section class="split-body">
+    <div class="reader" id="readerWrap">
 
   <div class="empty" id="emptyState">
     <strong>还没有文章</strong>
-    点左边的「粘贴文章」把你正在读的东西放进来，<br>
+    点左栏的「粘贴文章」把你正在读的东西放进来，<br>
     或者点「示例」先看看这东西怎么用。
   </div>
 
@@ -23,6 +34,10 @@
     <div class="reader-head">
       <h1 id="artTitle"></h1>
       <div class="reader-meta" id="artMeta"></div>
+    </div>
+
+    <div class="reader-tool-group" id="readerToolGroup">
+    <div class="reader-sticky" id="readerSticky">
       <div class="reader-actions">
         <button class="btn sm primary" id="btnFinish">读完了</button>
         <button class="btn sm" id="btnReopen">标记为未读</button>
@@ -30,14 +45,42 @@
         <button class="btn sm danger" id="btnDelete">删除</button>
       </div>
       <div class="click-mode" id="clickModeWrap">
-        <span class="cm-label">单击：</span>
+        <span class="cm-label">模式：</span>
         <button type="button" class="cm-btn on" id="cmSingle" aria-pressed="true">选一个</button>
         <button type="button" class="cm-btn" id="cmMulti" aria-pressed="false">选多个</button>
+        <button type="button" class="cm-btn" id="cmInk" aria-pressed="false">手写</button>
+        <button type="button" class="cm-btn cm-exit" id="cmInkExit" hidden>退出书写</button>
+        <button type="button" class="cm-btn cm-aux" id="inkVis" title="阅读时笔迹的显示程度">笔迹：淡</button>
+        <button type="button" class="cm-btn cm-aux" id="inkExport" title="把这一篇连同笔迹存成图片">存图</button>
         <div class="cm-hint" id="clickModeHint"></div>
       </div>
     </div>
 
-    <article class="prose" id="articleBody"></article>
+    <div class="ink-tools" id="inkTools" hidden>
+      <button type="button" class="ink-btn on" id="inkThin" aria-pressed="true" title="细笔">细笔</button>
+      <button type="button" class="ink-btn" id="inkThick" aria-pressed="false" title="粗笔">粗笔</button>
+      <span class="ink-sep" aria-hidden="true"></span>
+      <span class="ink-sws" id="inkSwatches">
+        <button type="button" class="ink-sw on" data-c="ink" aria-pressed="true" aria-label="墨色" title="墨色"></button>
+        <button type="button" class="ink-sw" data-c="rose" aria-pressed="false" aria-label="朱红" title="朱红"></button>
+        <button type="button" class="ink-sw" data-c="blue" aria-pressed="false" aria-label="靛蓝" title="靛蓝"></button>
+        <button type="button" class="ink-sw" data-c="gold" aria-pressed="false" aria-label="赭黄" title="赭黄"></button>
+        <button type="button" class="ink-sw" data-c="violet" aria-pressed="false" aria-label="紫" title="紫"></button>
+      </span>
+      <span class="ink-sep" aria-hidden="true"></span>
+      <button type="button" class="ink-btn" id="inkEraser" aria-pressed="false">橡皮</button>
+      <button type="button" class="ink-btn ink-size" id="inkEraserSize" title="橡皮大小">小</button>
+      <button type="button" class="ink-btn" id="inkUndo">撤销</button>
+      <button type="button" class="ink-btn" id="inkClear">清空</button>
+      <div class="ink-note" id="inkNote">笔迹盖在文字上，跟着文章一起滚动。</div>
+    </div>
+    </div>
+    <p class="ink-legacy" id="inkLegacy" hidden></p>
+
+    <div class="prose-wrap" id="proseWrap">
+      <article class="prose" id="articleBody"></article>
+      <canvas class="ink-layer" id="inkCanvas" aria-hidden="true"></canvas>
+    </div>
 
     <details class="target-list" id="targetBox" hidden>
       <summary>本文的目标词（<span id="targetCount">0</span>）· 读完后自检用，点开看</summary>
@@ -51,6 +94,11 @@
       选中的短语和句子同样可以「收藏」或「加入待学」，之后能让 AI 生成文章把它们写回来。<br>
       标记过的词会进待学。阅读中遇到一个词本身，不代表已经掌握。
     </div>
+    </div>
+  </div>
+  </section>
+  <div class="split-gutter">
+    <aside class="ink-rail" id="inkRail" hidden></aside>
   </div>
 </div>
 

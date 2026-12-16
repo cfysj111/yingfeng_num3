@@ -65,18 +65,22 @@ check("框架缺失计入 missing", "is … used to" in c.missing)
 check("框架提示词含 FRAMEWORK", "FRAMEWORK" in prompts.build_generation_prompt(["is … used to"])[1]["content"])
 
 # ---------- 3. 页面与新控件 ----------
-html = client.get("/").get_data(as_text=True)
-check("首页 200", client.get("/").status_code == 200)
+html = client.get("/read").get_data(as_text=True)
+check("封面 200", client.get("/").status_code == 200)
+check("阅读页 200", client.get("/read").status_code == 200)
 for token in ["cmSingle", "cmMulti", "wordMenu", "genModeBox", "genRandomWords",
               "genRandomPhrases", "genSpecified", "genRandom"]:
     check("模板含 " + token, token in html)
 check("已删除 genCount", "genCount" not in html)
 check("已删除目标词数", "目标词数" not in html)
 check("设置页 200", client.get("/settings").status_code == 200)
-check("待学页 200", client.get("/queue").status_code == 200)
+check("单词页 200", client.get("/words?pane=queue").status_code == 200)
+check("单词页含单词库分栏", "paneWordbank" in client.get("/words").get_data(as_text=True))
+check("旧待学地址跳转", client.get("/queue").status_code == 302)
+check("旧单词库地址跳转", client.get("/wordbank").status_code == 302)
 check("收藏页 200", client.get("/favorites").status_code == 200)
 boot = client.get("/api/bootstrap").get_json()
-check("版本号 v2.4", "v2.4" in (boot.get("build") or ""), boot.get("build"))
+check("版本号 v2.6", "v2.6" in (boot.get("build") or ""), boot.get("build"))
 
 # ---------- 4. 造待学数据 ----------
 for w, st in [("bakery", "unknown"), ("shelf", "unknown"), ("comic", "learning"),

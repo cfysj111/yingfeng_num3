@@ -207,7 +207,7 @@ class TestRelease(unittest.TestCase):
         client = app.app.test_client()
         db.upsert_state(states.on_mark_unknown(None, "abandon"))
         response = client.post("/api/generate", json={
-            "provider": "mock", "n": 1, "length": 400,
+            "provider": "mock", "targets": ["abandon"], "length": 400,
             "senses": {"abandon": "放弃"},
         })
         self.assertEqual(response.status_code, 200)

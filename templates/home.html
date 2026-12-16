@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}迎风三号 · 语境单词记忆{% endblock %}
+
+{% block back %}{% endblock %}
+{% block tabbar %}{% endblock %}
+
+{% block main %}
+<section class="cover">
+  <div class="cover-frame" aria-hidden="true"><i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i></div>
+
+  <div class="cover-head">
+    <h1 class="cover-title">迎风三号</h1>
+    <p class="cover-sub">语境单词记忆</p>
+  </div>
+
+  <div class="cover-grid">
+    <a class="cover-card" href="{{ url_for('page_reader') }}">
+      <span class="cover-label">阅读</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 6.5C10.4 5.2 8.3 4.6 5.5 4.6H4v13h1.7c2.7 0 4.7.6 6.3 1.8 1.6-1.2 3.6-1.8 6.3-1.8H20v-13h-1.5c-2.8 0-4.9.6-6.5 1.9Z"/>
+        <path d="M12 6.5v13"/>
+      </svg>
+    </a>
+    <a class="cover-card" href="{{ url_for('page_words') }}">
+      <span class="cover-label">单词</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 6.5h7M4 12h7M4 17.5h7M15.5 6.5H20M15.5 12H20M15.5 17.5H20"/>
+      </svg>
+    </a>
+    <a class="cover-card" href="{{ url_for('page_favorites') }}">
+      <span class="cover-label">收藏</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6.5 4.5h11v15l-5.5-3.6-5.5 3.6Z"/>
+      </svg>
+    </a>
+    <a class="cover-card" href="{{ url_for('page_settings') }}">
+      <span class="cover-label">设置</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 7h9M17 7h3M4 17h3M11 17h9"/>
+        <circle cx="15" cy="7" r="2"/>
+        <circle cx="9" cy="17" r="2"/>
+      </svg>
+    </a>
+  </div>
+</section>
+{% endblock %}

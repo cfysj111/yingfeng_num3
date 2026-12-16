@@ -277,6 +277,17 @@ window.YF = (function () {
 
   initTheme();
 
+  /* 顶栏高度写进 --topbar-h：阅读页的悬浮工具条要贴在它下面，
+     左栏吸顶也让同样的距离，免得两处各写一个魔法数字。 */
+  function syncTopbar() {
+    const bar = document.querySelector(".topbar");
+    if (!bar) return;
+    const h = Math.round(bar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty("--topbar-h", h + "px");
+  }
+  syncTopbar();
+  window.addEventListener("resize", syncTopbar);
+
   return {
     api: api,
     toast: toast,

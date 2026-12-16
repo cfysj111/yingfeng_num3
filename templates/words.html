@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}单词 · 迎风三号{% endblock %}
+
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>单词</h1>
+    <p>左边选「待学单词」看今天该复习什么，选「单词库」按词表看已经掌握和还没掌握的词。</p>
+  </div>
+</div>
+
+<div class="settings-layout">
+  <aside class="settings-side">
+    <div class="settings-side-title">单词</div>
+    <div class="settings-group">
+      <button type="button" class="settings-item on" data-words-pane="queue" aria-pressed="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 6.5h7M4 12h7M4 17.5h7M15.5 6.5H20M15.5 12H20M15.5 17.5H20"/>
+        </svg>
+        <span>待学单词</span>
+      </button>
+      <button type="button" class="settings-item" data-words-pane="wordbank" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="5" width="6.5" height="6" rx="1.2"/>
+          <rect x="13.5" y="5" width="6.5" height="6" rx="1.2"/>
+          <rect x="4" y="13" width="6.5" height="6" rx="1.2"/>
+          <rect x="13.5" y="13" width="6.5" height="6" rx="1.2"/>
+        </svg>
+        <span>单词库</span>
+      </button>
+    </div>
+  </aside>
+
+  <section class="settings-content">
+    <div class="settings-pane" id="paneQueue">
+      <div class="settings-pane-head">
+        <h2>待学单词</h2>
+        <p>单词按掌握程度分组；短语和句子不排复习时间，学完直接移出。读完后取消标注记为软掌握。</p>
+      </div>
+      <div class="pane-summary muted" id="queueSummary"></div>
+      <div class="tabs" id="tabs"></div>
+      <div class="word-grid" id="grid"></div>
+
+      <div class="phrase-block" id="phraseBlock" hidden>
+        <div class="block-head">
+          <h2>短语 / 句子 <span class="muted" id="phraseCount"></span></h2>
+          <p class="muted">在文章里选中短语或句子 → 「加入待学」。生成文章时可以把它们当作目标，让模型原样写回去。</p>
+        </div>
+        <div class="word-grid" id="phraseGrid"></div>
+      </div>
+
+      <div class="empty" id="queueEmpty" hidden>
+        <strong>待学还是空的</strong>
+        去文章里选中一个不认识的词点「标记生词」，或选中短语、句子点「加入待学」。
+      </div>
+    </div>
+
+    <div class="settings-pane" id="paneWordbank" hidden>
+      <div class="settings-pane-head">
+        <h2>单词库</h2>
+        <p>已掌握、未掌握、全部单词。读完文章时，范围内未被标记的词自动记为已掌握。</p>
+      </div>
+      <div class="pane-summary muted" id="wbSummary"></div>
+
+      <div class="section" style="margin-bottom:18px">
+        <h2>范围</h2>
+        <p class="desc">「全部单词」按所选词表显示，可多选；这里和设置页的抽词范围共用同一个设置。</p>
+        <div class="check-list" id="wbScope"></div>
+        <div class="hint muted" id="wbScopeHint" style="margin-top:10px;font-size:12px"></div>
+      </div>
+
+      <div class="wb-tools">
+        <input type="search" id="wbSearch" placeholder="搜索当前分类里的单词，也可搜中文释义" autocomplete="off">
+        <span class="muted" id="wbSearchHint"></span>
+      </div>
+
+      <div class="tabs" id="wbTabs"></div>
+      <div class="word-grid" id="wbGrid"></div>
+      <div class="wb-more"><button class="btn" id="wbMore" hidden>加载更多</button></div>
+
+      <div class="empty" id="wbEmpty" hidden>
+        <strong>这里还没有词</strong>
+        换个分类或清空搜索试试；也可以去阅读里读完一篇文章。
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  /* 待学单词 / 单词库 两个分栏：?pane=wordbank 可直接定位。
+     切换只改高亮和显隐，不重新加载页面，两个脚本各自管理自己的数据。 */
+  (function () {
+    var buttons = document.querySelectorAll("[data-words-pane]");
+    var panes = { queue: document.getElementById("paneQueue"), wordbank: document.getElementById("paneWordbank") };
+    function show(name) {
+      var pane = name === "wordbank" ? "wordbank" : "queue";
+      buttons.forEach(function (b) {
+        var on = b.getAttribute("data-words-pane") === pane;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      panes.queue.hidden = pane !== "queue";
+      panes.wordbank.hidden = pane !== "wordbank";
+      try {
+        var url = new URL(window.location.href);
+        url.searchParams.set("pane", pane);
+        window.history.replaceState(null, "", url);
+      } catch (err) { /* 老浏览器忽略 */ }
+    }
+    buttons.forEach(function (b) {
+      b.addEventListener("click", function () { show(b.getAttribute("data-words-pane")); });
+    });
+    var initial = null;
+    try { initial = new URLSearchParams(window.location.search).get("pane"); } catch (err) {}
+    show(initial === "wordbank" ? "wordbank" : "queue");
+  })();
+</script>
+<script src="{{ url_for('static', filename='js/queue.js') }}"></script>
+<script src="{{ url_for('static', filename='js/wordbank.js') }}"></script>
+{% endblock %}
